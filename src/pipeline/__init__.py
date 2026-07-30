@@ -1,4 +1,4 @@
-"""流程编排层 - 唯一的串联者，import 所有模块。"""
+"""流程编排层：消息 → LLM → 引擎 → 落地 的唯一串联者。"""
 
 from src.pipeline.orchestrator import Orchestrator
 from src.pipeline.scheduler import Scheduler

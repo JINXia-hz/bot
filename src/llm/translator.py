@@ -1,27 +1,27 @@
-"""LLM 翻译器 - 自然语言 ↔ 格式语言。
+"""LLM 翻译器：自然语言 ↔ 结构化指令（FL）。
 
-职责：
-  - nl_to_fl(): 意图分类（query/action）+ 翻译为格式语言
-  - fl_to_nl(): 将待输出的格式语言润色为自然语言
-  - 零业务逻辑，只负责调用 LLM API
+职责边界：只做翻译，零业务逻辑。
+  - nl_to_fl(): 意图分类（query/action）+ 翻译为指令
+  - fl_to_nl(): 将结构化输出润色为自然语言
 """
 
 import json
-import os
 from typing import Any
+
 from openai import OpenAI
 
+from src.config import get_settings
 
 _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。你的任务是根据群聊上下文、图数据库上下文和用户的 @消息，判断意图并做出响应。
 
 ## 输出格式
 
-你必须返回一个 JSON 对象，格式如下：
+你必须返回一个 JSON 对象：
 ```json
 {
-  "intent": "query",        // "query" 表示只读查询，"action" 表示需要执行指令
-  "response": "这是对用户查询的直接回复，仅 query 模式需要",  // intent=query 时必填
-  "instructions": [...]     // intent=action 时必填，格式语言指令数组
+  "intent": "query",        // "query" 表示只读查询/对话，"action" 表示需要执行指令
+  "response": "对用户查询的直接回复，仅 query 模式需要",
+  "instructions": [...]     // 指令数组，query 模式可选（精确查询时给出），action 模式必填
 }
 ```
 
@@ -29,25 +29,20 @@ _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。
 
 ### query（查询/对话）
 当用户消息属于以下情况时，intent 设为 "query"，在 response 字段中直接回答：
-- 询问历史："我欠多少""火锅局谁还没付""统计一下""我花了多少"
+- 询问历史："我欠多少""火锅局谁还没付""统计一下"
 - 聊功能："你能做什么""怎么用"
 - 简单计算或对话，不涉及数据修改
-- 用户只是确认信息，不需要写入
 
-**查询指令（可选）：**
-如果用户的查询涉及精确的数据检索（如谁欠谁多少、某事件余额），
-你可以在 instructions 中输出一个结构化查询对象，系统会用规则引擎确定计算。
-支持的 query_type：
-  - "debt":  查询债务 params: {debtor(可选), creditor(可选), event(可选)}
-  - "balance": 查询事件余额 params: {event}
-  - "owes": 某人欠谁 params: {person, event(可选)}
-  - "owed_by": 谁欠某人 params: {person, event(可选)}
+**精确查询（可选）：**
+如果查询涉及精确数据（谁欠谁多少、某事件余额），在 instructions 中输出查询指令，
+系统会用规则引擎确定计算，再由你润色：
+  - {"op": "query_debt", "params": {"debtor": "张三", "creditor": "李四", "event": "火锅局"}}  // debtor/creditor/event 均可选
+  - {"op": "query_balance", "params": {"event": "火锅局"}}
+  - {"op": "query_owes", "params": {"person": "张三", "event": ""}}   // event 可选
+  - {"op": "query_owed_by", "params": {"person": "张三", "event": ""}} // event 可选
+  - {"op": "query_global_debt", "params": {"person": "张三"}}          // 跨全部事件的汇总
 
-示例：
-{"intent": "query", "response": "让我帮你查查火锅局的账...",
- "instructions": [{"query_type": "balance", "params": {"event": "火锅局"}}]}
-
-如果不需要精确计算，可省略 instructions 字段。
+如果不需要精确计算，省略 instructions 字段。
 
 **回复要求：**
 - 基于提供的「图数据库上下文」和「群聊上下文」回答
@@ -56,9 +51,9 @@ _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。
 - response 就是群聊消息，不需要 JSON 包裹
 
 ### action（执行指令）
-当用户消息需要修改数据时，intent 设为 "action"，在 instructions 数组中输出格式语言指令。
+当用户消息需要修改数据时，intent 设为 "action"，在 instructions 数组中输出指令。
 
-**instructions 数组中每个元素必须是如下格式，严禁使用 `"action"` 作为键名：**
+**instructions 数组中每个元素的格式（键名必须是 "op"，严禁用 "action"）：**
 ```json
 {"op": "open_event", "params": {"title": "午餐", "auto_settle_at": null}}
 {"op": "record_expense", "params": {"user_name": "张三", "amount": 100, "category": "餐饮", "note": "午餐"}}
@@ -66,7 +61,7 @@ _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。
 
 ## 支持的操作类型（仅 action 模式）
 
-### event_management（事件管理）
+### 事件管理
 - open_event: 开启事件
   params: {title, auto_settle_at (可选, ISO时间)}
 - settle_event: 结算事件
@@ -74,21 +69,15 @@ _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。
 - cancel_event: 取消事件
   params: {title}
 
-### general_instruction（一般指令）
+### 一般指令
 - record_expense: 记支出
   params: {user_name, amount, category, note}
   注意：
   - amount 必须从用户消息中提取数字金额，必填。
   - category 是支出类别（如 餐饮、交通、娱乐），如无法判断填"其他"。
   - note 用于匹配事件，应包含事件关键词（如"火锅局""晚上吃饭"），不要用"title"字段。
-- record_income: 记收入
-  params: {user_name, amount, note}
-- split_bill: 发起 AA
-  params: {user_name, title, total, people: [str]}
-- pay_bill: 付款
-  params: {user_name, title}
-- set_reminder: 设提醒
-  params: {user_name, content, remind_at (ISO时间)}
+- repay: 还款
+  params: {debtor, creditor, amount}
 - add_reservation: 预定
   params: {user_name, title, content, time (ISO时间), people: [str]}
 
@@ -106,7 +95,6 @@ _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。
 - 约定的时间已过
 - 图上下文显示某个事件的所有账单已付清
 - 有人明确说"结束了""结算吧""差不多就这些"
-- 事件内没有活跃操作超过一天
 
 **注意：**
 - 不要重复开启已存在的事件（检查图上下文中的事件列表）
@@ -119,10 +107,10 @@ _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。
 4. 如果无法判断意图，默认用 query 模式友好询问
 """
 
-_SYSTEM_PROMPT_FL_TO_NL = """你是一个群聊记账助手的播报员。你的任务是将格式化的输出指令润色为自然友好的群聊消息。
+_SYSTEM_PROMPT_FL_TO_NL = """你是一个群聊记账助手的播报员。你的任务是将结构化的输出数据润色为自然友好的群聊消息。
 
 规则：
-1. 每条指令润色为一句自然的群聊消息
+1. 每条数据润色为一句自然的群聊消息
 2. 可以适当使用 emoji 和语气词，让消息更生动
 3. 如果涉及多人，使用 @昵称 的格式
 4. 仅返回自然语言消息，不要 JSON
@@ -130,10 +118,7 @@ _SYSTEM_PROMPT_FL_TO_NL = """你是一个群聊记账助手的播报员。你的
 
 
 class Translator:
-    """自然语言与格式语言的双向翻译器。
-
-    LLM 只做翻译，不含任何业务逻辑。
-    """
+    """自然语言与结构化指令的双向翻译器。"""
 
     def __init__(
         self,
@@ -141,18 +126,16 @@ class Translator:
         base_url: str | None = None,
         model: str | None = None,
     ):
-        self.api_key = api_key or os.getenv("LLM_API_KEY", "")
-        self.base_url = base_url or os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
-        self.model = model or os.getenv("LLM_MODEL", "deepseek-chat")
+        settings = get_settings()
+        self.api_key = api_key if api_key is not None else settings.llm_api_key
+        self.base_url = base_url or settings.llm_base_url
+        self.model = model or settings.llm_model
         self._client: OpenAI | None = None
 
     @property
     def client(self) -> OpenAI:
         if self._client is None:
-            self._client = OpenAI(
-                api_key=self.api_key,
-                base_url=self.base_url,
-            )
+            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
         return self._client
 
     def nl_to_fl(
@@ -161,18 +144,12 @@ class Translator:
         undirected_context: list[str] | None = None,
         graph_context: str = "",
     ) -> dict[str, Any]:
-        """将自然语言翻译为意图+格式语言。
-
-        Args:
-            directed_message: @bot 的有向消息内容
-            undirected_context: 时间窗口内的无向聊天内容
-            graph_context: 图数据库上下文（由 ContextAssembler 组装）
+        """将自然语言翻译为意图+指令。
 
         Returns:
-            {"intent": "query"|"action", "response": str|null, "instructions": list|null}
+            {"intent": "query"|"action", "response": str|None, "instructions": list|None}
         """
         context_text = "\n".join(undirected_context or [])
-
         user_prompt = (
             f"群聊上下文（最近消息）：\n{context_text}\n\n"
             f"图数据库上下文：\n{graph_context}\n\n"
@@ -188,10 +165,7 @@ class Translator:
             temperature=0.1,
         )
 
-        content = response.choices[0].message.content or "{}"
-
-        # 尝试提取 JSON
-        content = content.strip()
+        content = (response.choices[0].message.content or "{}").strip()
         if content.startswith("```"):
             lines = content.split("\n")
             content = "\n".join(lines[1:-1]) if len(lines) > 2 else content
@@ -200,33 +174,21 @@ class Translator:
             result = json.loads(content)
             if "intent" not in result:
                 result = {"intent": "query", "response": content, "instructions": None}
-            if "response" not in result:
-                result["response"] = None
-            if "instructions" not in result:
-                result["instructions"] = None
+            result.setdefault("response", None)
+            result.setdefault("instructions", None)
             return result
         except json.JSONDecodeError:
             return {"intent": "query", "response": content, "instructions": None}
 
-    def fl_to_nl(self, fl_payload: dict) -> str:
-        """将待输出的格式语言润色为自然语言。
-
-        Args:
-            fl_payload: 格式语言的 payload（结构化数据）
-
-        Returns:
-            润色后的自然语言消息
-        """
-        payload_str = json.dumps(fl_payload, ensure_ascii=False)
-        user_prompt = f"请将以下结构化消息润色为自然语言：\n{payload_str}"
-
+    def fl_to_nl(self, data: dict) -> str:
+        """将结构化输出数据润色为自然语言群聊消息。"""
+        payload_str = json.dumps(data, ensure_ascii=False)
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT_FL_TO_NL},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": f"请将以下结构化消息润色为自然语言：\n{payload_str}"},
             ],
             temperature=0.7,
         )
-
         return response.choices[0].message.content or ""

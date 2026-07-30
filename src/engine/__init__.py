@@ -1,23 +1,40 @@
-"""计算引擎 v2 — 规则推理 + LLM 翻译 + 图搜索。
+"""规则引擎：声明式规则 + 单一求值器。
 
-引擎层架构（v2）：
-  rule_engine.py      → Prolog 风格规则 DSL（Rule / Clause / Fact / Var / Binding）
-  inference.py        → 后向链 + 前向链推理引擎
-  graph_searcher.py   → 图搜索引擎（Cypher → 命名查询）
-  action_handler.py   → 内置动作处理器
-  translator.py       → LLM 翻译（自然语言 ↔ 格式语言）
-  event_manager.py    → 事件生命周期管理
-  rules/              → 声明式规则库
+公开面：
+  - Rule / 步骤类型    声明规则
+  - Evaluator          执行引擎契约 run(instruction) -> EvalResult
+  - FUNCTIONS          纯函数注册表
+  - all_rules()        全部业务规则
 """
 
-from src.engine.translator import Translator
-from src.engine.event_manager import EventManager
-from src.engine.rule_engine import Rule, Fact, Var, Clause, RuleBase
-from src.engine.graph_searcher import GraphSearcher
-from src.engine.inference import InferenceEngine
+from src.engine.evaluator import EvalResult, Evaluator, NodeSpec
+from src.engine.functions import FUNCTIONS
+from src.engine.rule import (
+    Derive,
+    Emit,
+    Guard,
+    InferenceError,
+    Need,
+    Produce,
+    Ref,
+    Rule,
+    SetStatus,
+)
+from src.engine.rules import all_rules
 
 __all__ = [
-    "Translator", "EventManager",
-    "Rule", "Fact", "Var", "Clause", "RuleBase",
-    "GraphSearcher", "InferenceEngine",
+    "FUNCTIONS",
+    "Derive",
+    "Emit",
+    "EvalResult",
+    "Evaluator",
+    "Guard",
+    "InferenceError",
+    "Need",
+    "NodeSpec",
+    "Produce",
+    "Ref",
+    "Rule",
+    "SetStatus",
+    "all_rules",
 ]

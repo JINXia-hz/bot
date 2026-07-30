@@ -1,57 +1,71 @@
-"""集成测试：repay → 穿透还款 → debt_settled/residual 完整链路。"""
+"""集成测试：穿透还款（跨事件、溢出填补、查询扣减）。
 
-import pytest
-from src.engine.rule_engine import Fact
+覆盖旧系统的关键 bug：还款后债务仍在账上（双重计数）。
+"""
 
-
-class TestRepayFlow:
-    """穿透还款：跨事件债务、溢出填补、部分清偿。"""
-
-    def test_repay_single_debt_fully(self, engine, multi_event_db):
-        """还款金额刚好覆盖最小债务。火锅局李四欠张三30，还35。先还完火锅局30，剩5。"""
-        ops = engine.forward_chain(Fact("repay", {
-            "debtor": "李四", "creditor": "张三", "amount": 35,
-        }))
-
-        # repay_with_overflow 现在由 ActionHandler 直接处理
-        create_ops = [o for o in ops if o["type"] == "create_dp"]
-        assert len(create_ops) >= 1, f"Expected at least 1 create_dp op, got {ops}"
-
-    def test_repay_less_than_debt(self, engine, multi_event_db):
-        """还款少于全部债务，部分清偿。"""
-        ops = engine.forward_chain(Fact("repay", {
-            "debtor": "李四", "creditor": "张三", "amount": 10,
-        }))
-        create_ops = [o for o in ops if o["type"] == "create_dp"]
-        assert len(create_ops) >= 1
-
-    def test_repay_more_than_all_debts(self, engine, multi_event_db):
-        """还款远超所有债务，剩余部分创建反向 credit。"""
-        ops = engine.forward_chain(Fact("repay", {
-            "debtor": "李四", "creditor": "张三", "amount": 100,
-        }))
-        create_ops = [o for o in ops if o["type"] == "create_dp"]
-        assert len(create_ops) >= 1
-
-    def test_repay_no_debt(self, engine):
-        """两人之间没有债务时，repay 不崩溃。"""
-        ops = engine.forward_chain(Fact("repay", {
-            "debtor": "路人A", "creditor": "路人B", "amount": 100,
-        }))
-        # 没匹配到债务，但不应崩溃
-        assert isinstance(ops, list)
+from tests.conftest import open_event, run_instruction
 
 
-class TestGlobalDebtQuery:
-    """全局欠款查询。"""
+def _setup_debt(store, evaluator, event_title, amount=50):
+    open_event(store, evaluator, title=event_title)
+    run_instruction(
+        store,
+        evaluator,
+        "record_expense",
+        user_name="张三",
+        amount=amount * 2,
+        category="餐饮",
+        note=event_title,
+        people=["张三", "李四"],
+    )
 
-    def test_global_owes_summary(self, engine, multi_event_db):
-        """跨事件全局欠款汇总。"""
-        bindings = engine.query(Fact("global_debt", {
-            "person": "张三",
-            "total_owe": Fact.Var("TO") if False else None,
-            "total_owed": Fact.Var("TR") if False else None,
-            "net": Fact.Var("N") if False else None,
-        }))
-        # global_owes_summary 是聚合查询，只返回一行
-        assert len(bindings) <= 1  # 可能有或没有结果，但不崩溃
+
+def test_repay_full(store, evaluator):
+    _setup_debt(store, evaluator, "火锅局", amount=50)
+    event = store.find_event_like("火锅局")
+    assert store.event_debts(event.id)[0]["remaining"] == 50.0
+
+    run_instruction(store, evaluator, "repay", debtor="李四", creditor="张三", amount=50)
+    assert store.event_debts(event.id) == []  # 已还清的债不再出现
+
+
+def test_repay_partial(store, evaluator):
+    _setup_debt(store, evaluator, "火锅局", amount=50)
+    run_instruction(store, evaluator, "repay", debtor="李四", creditor="张三", amount=20)
+    event = store.find_event_like("火锅局")
+    debts = store.event_debts(event.id)
+    assert len(debts) == 1
+    assert debts[0]["remaining"] == 30.0  # 部分清偿后余额正确
+
+
+def test_repay_cross_event_overflow(store, evaluator):
+    """一笔还款穿透两个事件，溢出部分填补下一笔。"""
+    _setup_debt(store, evaluator, "火锅局", amount=30)
+    _setup_debt(store, evaluator, "烧烤局", amount=40)
+
+    # 李四共欠 30 + 40 = 70，还 60 → 第一笔清，第二笔剩 10
+    run_instruction(store, evaluator, "repay", debtor="李四", creditor="张三", amount=60)
+
+    hotpot = store.find_event_like("火锅局")
+    bbq = store.find_event_like("烧烤局")
+    assert store.event_debts(hotpot.id) == []
+    assert store.event_debts(bbq.id)[0]["remaining"] == 10.0
+
+
+def test_repay_overflow_creates_reverse_debt(store, evaluator):
+    """还多了 → 对方反过来欠。"""
+    _setup_debt(store, evaluator, "火锅局", amount=50)
+    run_instruction(store, evaluator, "repay", debtor="李四", creditor="张三", amount=80)
+
+    summary = store.global_debt_summary("张三")
+    assert summary["total_owe"] == 30.0  # 张三反过来欠李四 30
+    assert summary["net"] == -30.0
+
+
+def test_repay_reply_generated(store, evaluator):
+    _setup_debt(store, evaluator, "火锅局", amount=50)
+    _, created = run_instruction(
+        store, evaluator, "repay", debtor="李四", creditor="张三", amount=50
+    )
+    replies = [n for n in created if n.kind == "reply"]
+    assert replies and "50" in replies[0].payload["text"]

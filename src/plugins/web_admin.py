@@ -6,7 +6,7 @@
 
 import logging
 
-from nonebot import get_app
+from nonebot import get_app, get_driver
 
 try:
     from fastapi import FastAPI
@@ -37,7 +37,11 @@ async def _mount_admin_router() -> None:
 
 
 # 使用 on_startup 钩子确保驱动已初始化
-from nonebot import get_driver
+try:
+    driver = get_driver()
+except ValueError:
+    # 在测试等未初始化 NoneBot 的环境中允许导入本模块
+    driver = None
 
-driver = get_driver()
-driver.on_startup(_mount_admin_router)
+if driver is not None:
+    driver.on_startup(_mount_admin_router)

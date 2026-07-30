@@ -1,64 +1,128 @@
-"""集成测试：record_expense → balance → debt 完整链路。"""
+"""集成测试：支出 → 余额 → 债务 完整链路（含因果边）。
 
-import pytest
-from src.engine.rule_engine import Fact
-from src.graph.data_point_repo import DataPointRepo
+覆盖旧系统的关键 bug：记支出后债务拆解静默失效。
+"""
 
-
-class TestExpenseFlow:
-    """测试从记一笔支出到余额和债务的完整链条。"""
-
-    def test_record_expense_triggers_balance(self, engine, hotpot_event, dp_repo):
-        """火锅局已有 3 笔支出 + 3 个参与者。记第 4 笔时触发 balance 重算。"""
-        ops = engine.forward_chain(Fact("record_expense", {
-            "user_name": "赵六", "amount": 60,
-            "category": "饮食", "note": "火锅局",
-        }))
-
-        # 应包含 create_dp ops
-        create_ops = [o for o in ops if o["type"] == "create_dp"]
-        dp_types = {o.get("dp_type") for o in create_ops}
-        # 至少应有：participant_entry（赵六不在事件中），expense, balance
-        assert "expense" in dp_types, f"Expected expense in ops, got types: {dp_types}"
-        # balance 应该有（不是必须——取决于规则链是否完整执行）
-        # 但至少 expense dp 一定产生
-
-    def test_new_participant_auto_join(self, engine, hotpot_event):
-        """新参与者（没在事件中的）记账时自动创建 participant_entry。"""
-        ops = engine.forward_chain(Fact("record_expense", {
-            "user_name": "新来的人", "amount": 80,
-            "category": "餐", "note": "火锅局",
-        }))
-        create_ops = [o for o in ops if o["type"] == "create_dp"]
-        types = [o.get("dp_type") for o in create_ops]
-        # 应有 participant_entry 和 expense
-        assert "participant_entry" in types or "expense" in types
-
-    def test_no_event_record_expense(self, engine):
-        """完全没有匹配到事件时，直接创建不关联事件的 expense dp。"""
-        ops = engine.forward_chain(Fact("record_expense", {
-            "user_name": "路人", "amount": 30,
-            "category": "零食", "note": "随便吃点",
-        }))
-        create_ops = [o for o in ops if o["type"] == "create_dp"]
-        assert len(create_ops) >= 1
-        # 第一个 create_dp 应该是 expense，不带 event_id
-        assert create_ops[0]["dp_type"] == "expense"
+from src.core.node import Kind
+from tests.conftest import open_event, run_instruction
 
 
-class TestMultiEventFlow:
-    """多场景下事件互不干扰。"""
+def test_expense_full_chain(store, evaluator):
+    event = open_event(store, evaluator)
 
-    def test_different_events_separate(self, engine, multi_event_db):
-        """火锅局和KTV局各自独立。"""
-        # 火锅局加一笔
-        ops1 = engine.forward_chain(Fact("record_expense", {
-            "user_name": "小A", "amount": 45, "category": "加菜", "note": "火锅局",
-        }))
-        assert len([o for o in ops1 if o["type"] == "create_dp"]) >= 1
+    _, created = run_instruction(
+        store,
+        evaluator,
+        "record_expense",
+        user_name="张三",
+        amount=150,
+        category="餐饮",
+        note="火锅局",
+        people=["张三", "李四", "王五"],
+    )
+    kinds = [n.kind for n in created]
+    # 张三在开事件时已自动加入，本批只需补入李四、王五
+    assert kinds.count(Kind.PARTICIPANT) == 2
+    assert set(store.event_participants(event.id)) == {"张三", "李四", "王五"}
+    assert Kind.EXPENSE in kinds
+    assert Kind.BALANCE in kinds
+    assert kinds.count(Kind.DEBT) == 2  # 李四、王五各欠张三 50
+    assert Kind.REPLY in kinds
 
-        # KTV局加一笔
-        ops2 = engine.forward_chain(Fact("record_expense", {
-            "user_name": "小B", "amount": 20, "category": "酒水", "note": "KTV局",
-        }))
-        assert len([o for o in ops2 if o["type"] == "create_dp"]) >= 1
+    debts = store.event_debts(event.id)
+    assert {(d["debtor"], d["creditor"], d["remaining"]) for d in debts} == {
+        ("李四", "张三", 50.0),
+        ("王五", "张三", 50.0),
+    }
+
+
+def test_expense_balance_recalculated(store, evaluator):
+    event = open_event(store, evaluator)
+    people = ["张三", "李四"]
+    run_instruction(
+        store,
+        evaluator,
+        "record_expense",
+        user_name="张三",
+        amount=100,
+        category="餐饮",
+        note="火锅局",
+        people=people,
+    )
+    run_instruction(
+        store,
+        evaluator,
+        "record_expense",
+        user_name="李四",
+        amount=40,
+        category="餐饮",
+        note="火锅局",
+        people=people,
+    )
+
+    balance = store.latest_balance(event.id)
+    assert balance.payload["balances"]["张三"] == {"paid": 100.0, "owe": 70.0, "net": 30.0}
+    assert balance.payload["balances"]["李四"] == {"paid": 40.0, "owe": 70.0, "net": -30.0}
+
+
+def test_expense_without_event(store, evaluator):
+    _, created = run_instruction(
+        store,
+        evaluator,
+        "record_expense",
+        user_name="张三",
+        amount=50,
+        category="其他",
+        note="不存在的局",
+        people=["张三"],
+    )
+    kinds = [n.kind for n in created]
+    assert Kind.EXPENSE in kinds
+    assert Kind.BALANCE not in kinds
+    assert Kind.DEBT not in kinds
+
+
+def test_causal_lineage(store, evaluator):
+    """支出 → 余额 → 债务 的因果边可追溯。"""
+    open_event(store, evaluator)
+    _, created = run_instruction(
+        store,
+        evaluator,
+        "record_expense",
+        user_name="张三",
+        amount=90,
+        category="餐饮",
+        note="火锅局",
+        people=["张三", "李四", "王五"],
+    )
+    by_kind = {}
+    for n in created:
+        by_kind.setdefault(n.kind, []).append(n)
+
+    expense = by_kind[Kind.EXPENSE][0]
+    balance = by_kind[Kind.BALANCE][0]
+    debts = by_kind[Kind.DEBT]
+
+    # balance 的前因含 expense；debt 的前因含 balance
+    assert expense.id in {n.id for n in store.causes(balance.id)}
+    for d in debts:
+        assert balance.id in {n.id for n in store.causes(d.id)}
+
+
+def test_new_participant_auto_added(store, evaluator):
+    """记账人不在事件中时自动补入。"""
+    event = open_event(store, evaluator)
+    assert store.event_participants(event.id) == ["张三"]  # 创建者
+
+    run_instruction(
+        store,
+        evaluator,
+        "record_expense",
+        user_name="赵六",
+        amount=60,
+        category="餐饮",
+        note="火锅局",
+        people=["赵六", "张三"],
+    )
+    participants = store.event_participants(event.id)
+    assert "赵六" in participants

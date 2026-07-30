@@ -1,73 +1,55 @@
-"""测试共享 fixtures。"""
+"""pytest 共享 fixture。
 
-import sys
-from pathlib import Path
+DB 隔离：每个测试用独立 tmp_path 下的 kuzu 库（环境变量 + 配置缓存重置），
+同一套机制服务所有测试，无顺序敏感。
+"""
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+import json
 
 import pytest
-from kuzu import Database, Connection
 
-from src.graph.schema import init_schema
-from src.graph.data_point_repo import DataPointRepo
-from src.engine.graph_searcher import GraphSearcher
-from src.engine.inference import InferenceEngine
-from src.engine.rules import get_rule_base
+from src.config import get_settings
+from src.core.store import Store, close_connection, reset_database
+from src.engine import FUNCTIONS, Evaluator, all_rules
 
 
 @pytest.fixture
-def temp_db_conn():
-    db = Database()
-    conn = Connection(db)
-    init_schema(conn)
-    yield conn
-    db.close()
+def store(tmp_path, monkeypatch):
+    """独立临时数据库的 Store。"""
+    monkeypatch.setenv("KUZU_DB_PATH", str(tmp_path / "test.kuzu"))
+    get_settings.cache_clear()
+    close_connection()
+    s = Store()
+    yield s
+    reset_database()
+    get_settings.cache_clear()
 
 
 @pytest.fixture
-def searcher(temp_db_conn):
-    return GraphSearcher(temp_db_conn)
-
-
-@pytest.fixture
-def rule_base():
-    return get_rule_base()
-
-
-@pytest.fixture
-def engine(rule_base, searcher):
-    return InferenceEngine(rule_base, searcher)
-
-
-@pytest.fixture
-def dp_repo(temp_db_conn):
-    return DataPointRepo(temp_db_conn)
+def evaluator(store):
+    """装载全部业务规则的求值器。"""
+    return Evaluator(store, FUNCTIONS, all_rules())
 
 
 class MockTranslator:
-    def __init__(self):
-        self._nl_to_fl_response = None
-        self._fl_to_nl_response = None
-        self.nl_to_fl_calls = []
-        self.fl_to_nl_calls = []
+    """LLM 翻译器替身：零 API 调用。
 
-    def set_nl_to_fl(self, response: dict):
-        self._nl_to_fl_response = response
+    responses: nl_to_fl 的应答队列（按消费顺序弹出）；
+    fl_to_nl: 优先返回 data["text"]，否则 JSON 原样。
+    """
 
-    def set_fl_to_nl(self, response: str):
-        self._fl_to_nl_response = response
+    def __init__(self, responses: list[dict] | None = None):
+        self.responses = list(responses or [])
+        self.polished: list[dict] = []
 
-    def nl_to_fl(self, content, context_texts, graph_ctx):
-        self.nl_to_fl_calls.append((content, context_texts, graph_ctx))
-        return self._nl_to_fl_response or {"intent": "query", "response": "mock reply", "instructions": None}
+    def nl_to_fl(self, directed_message, undirected_context=None, graph_context=""):
+        if self.responses:
+            return self.responses.pop(0)
+        return {"intent": "query", "response": "mock 回复", "instructions": None}
 
-    def fl_to_nl(self, payload):
-        self.fl_to_nl_calls.append(payload)
-        if self._fl_to_nl_response:
-            return self._fl_to_nl_response
-        import json
-        params = payload.get("params", {})
-        return str(params.get("result", json.dumps(payload, ensure_ascii=False)))
+    def fl_to_nl(self, data):
+        self.polished.append(data)
+        return data.get("text") or json.dumps(data, ensure_ascii=False)
 
 
 @pytest.fixture
@@ -75,85 +57,25 @@ def mock_translator():
     return MockTranslator()
 
 
-def _create_event(conn, eid, title, created_by):
-    """CREATE Event — 用内联值绕过 kuzu TIMESTAMP binder 问题。"""
-    conn.execute(f"""
-        CREATE (e:Event {{
-            id: '{eid}', title: '{title}', status: 'active',
-            trigger_type: 'manual',
-            auto_settle_at: timestamp('2026-06-25 22:00:00'),
-            settled_at: timestamp('2026-06-25 22:00:00'), summary_dp_id: '',
-            created_by: '{created_by}',
-            created_at: timestamp('2026-06-25 22:00:00')
-        }})
-    """)
+def run_instruction(store, evaluator, op, **params):
+    """测试辅助：持久化一条指令并完整执行（求值 + 落地）。"""
+    from src.core.node import Kind, Node
+
+    instr = store.add(Node(kind=Kind.INSTRUCTION, payload={"op": op, "params": params}))
+    result = evaluator.run(instr)
+    created = evaluator.materialize(result, instr)
+    return result, created
 
 
-def _create_expense(dp_repo, eid, user, amt, note):
-    dpid = f"dp_exp_{user}_{amt}_{note}"
-    dp_repo.create("expense", user, {"amount": amt, "category": "餐饮", "note": note}, event_id=eid, dp_id=dpid)
-    dp_repo.link_to_event(dpid, eid)
-
-
-def _create_balance(dp_repo, eid, balances):
-    dpid = f"dp_balance_{eid}"
-    dp_repo.create("balance", "system", balances, event_id=eid, dp_id=dpid)
-    dp_repo.link_to_event(dpid, eid)
-
-
-def _create_debt(dp_repo, eid, debtor, creditor, amt):
-    dpid = f"dp_debt_{debtor}_{creditor}_{eid}"
-    dp_repo.create("debt", debtor, {"debtor": debtor, "creditor": creditor, "amount": amt}, event_id=eid, dp_id=dpid)
-    dp_repo.link_to_event(dpid, eid)
-
-
-@pytest.fixture
-def hotpot_event(temp_db_conn, dp_repo):
-    eid = "e_hotpot"
-    _create_event(temp_db_conn, eid, "火锅局", "张三")
-    for user, amt in [("张三", 150), ("李四", 80), ("王五", 100)]:
-        _create_expense(dp_repo, eid, user, amt, "火锅局")
-    return {"event_id": eid, "title": "火锅局", "users": ["张三", "李四", "王五"]}
-
-
-@pytest.fixture
-def hotpot_with_balance(hotpot_event, dp_repo):
-    eid = hotpot_event["event_id"]
-    _create_balance(dp_repo, eid, {
-        "张三": {"paid": 150, "owe": 110, "net": 40},
-        "李四": {"paid": 80, "owe": 110, "net": -30},
-        "王五": {"paid": 100, "owe": 110, "net": -10},
-    })
-    _create_debt(dp_repo, eid, "李四", "张三", 30)
-    _create_debt(dp_repo, eid, "王五", "张三", 10)
-    return hotpot_event
-
-
-@pytest.fixture
-def multi_event_db(temp_db_conn, dp_repo):
-    e1 = "e_hotpot"
-    e2 = "e_ktv"
-    _create_event(temp_db_conn, e1, "火锅局", "张三")
-    _create_event(temp_db_conn, e2, "KTV局", "李四")
-
-    for user, amt in [("张三", 150), ("李四", 80), ("王五", 100)]:
-        _create_expense(dp_repo, e1, user, amt, "火锅局")
-    _create_balance(dp_repo, e1, {
-        "张三": {"paid": 150, "owe": 110, "net": 40},
-        "李四": {"paid": 80, "owe": 110, "net": -30},
-        "王五": {"paid": 100, "owe": 110, "net": -10},
-    })
-    _create_debt(dp_repo, e1, "李四", "张三", 30)
-    _create_debt(dp_repo, e1, "王五", "张三", 10)
-
-    for user, amt in [("李四", 50), ("张三", 15), ("赵六", 10)]:
-        _create_expense(dp_repo, e2, user, amt, "KTV局")
-    _create_balance(dp_repo, e2, {
-        "张三": {"paid": 15, "owe": 25, "net": -10},
-        "李四": {"paid": 50, "owe": 25, "net": 25},
-        "赵六": {"paid": 10, "owe": 25, "net": -15},
-    })
-    _create_debt(dp_repo, e2, "张三", "李四", 10)
-    _create_debt(dp_repo, e2, "赵六", "李四", 15)
-
-    return {"hotpot": e1, "ktv": e2}
+def open_event(store, evaluator, title="火锅局", user="张三"):
+    """测试辅助：开启一个事件并返回事件节点。"""
+    _, created = run_instruction(
+        store,
+        evaluator,
+        "open_event",
+        title=title,
+        auto_settle_at="",
+        auto_settle_hours=24,
+        user_name=user,
+    )
+    return next(n for n in created if n.kind == "event")

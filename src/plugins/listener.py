@@ -1,29 +1,38 @@
 """NoneBot2 消息监听插件。
 
-监听群聊消息，区分有向/无向，收集到图数据库，
-并触发 orchestrator 处理 @bot 消息。
+监听群聊消息：无向消息只存储；有向消息（@bot）经编排器处理并回复。
+编排器是同步的（kuzu + LLM HTTP），一律经 anyio.to_thread 移出事件循环。
 """
 
 import logging
 import re
-from nonebot import on_message, get_driver
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
-from nonebot.rule import Rule
 
-from src.graph.raw_message_repo import RawMessageRepo
+import anyio
+from nonebot import get_bot, get_driver, on_message
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
+
+from src.pipeline.orchestrator import Orchestrator
+from src.pipeline.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
 
-# 全局 orchestrator 引用，在 bot.py 启动时注入
-_orchestrator = None
-_scheduler = None
+# 启动时由 bot.py 注入
+_orchestrator: Orchestrator | None = None
+_scheduler: Scheduler | None = None
 
 
-def inject(orchestrator, scheduler) -> None:
-    """注入 orchestrator 和 scheduler 实例。"""
+def inject(orchestrator: Orchestrator, scheduler: Scheduler) -> None:
+    """注入业务组件，并把群消息发送回调接入调度器。"""
     global _orchestrator, _scheduler
     _orchestrator = orchestrator
     _scheduler = scheduler
+    scheduler.set_sender(_send_to_group)
+
+
+async def _send_to_group(group_id: str, text: str) -> None:
+    """调度器的群消息发送回调。"""
+    bot = get_bot()
+    await bot.send_group_msg(group_id=int(group_id), message=text)
 
 
 async def _is_at_bot(event: GroupMessageEvent) -> bool:
@@ -31,8 +40,7 @@ async def _is_at_bot(event: GroupMessageEvent) -> bool:
     if event.is_tome():
         return True
     # 部分协议可能不支持 is_tome()，备用检查 @bot 关键词
-    msg = str(event.get_message()).strip()
-    return msg.startswith("@bot")
+    return str(event.get_message()).strip().startswith("@bot")
 
 
 _MENTION_RE = re.compile(r"@([^\s@]+)")
@@ -41,10 +49,7 @@ _MENTION_RE = re.compile(r"@([^\s@]+)")
 async def _resolve_qq_to_name(bot: Bot, group_id: int, qq: str) -> str:
     """通过 OneBot V11 接口把 qq 号解析成群名片/昵称，失败时返回 qq 号。"""
     try:
-        info = await bot.get_group_member_info(
-            group_id=group_id, user_id=int(qq), no_cache=False
-        )
-        # 部分实现返回 dict，部分返回 Member 对象
+        info = await bot.get_group_member_info(group_id=group_id, user_id=int(qq), no_cache=False)
         if isinstance(info, dict):
             return info.get("card") or info.get("nickname") or qq
         return getattr(info, "card", None) or getattr(info, "nickname", None) or qq
@@ -77,31 +82,23 @@ async def _extract_mentions(bot: Bot, event: GroupMessageEvent) -> list[str]:
                 mentioned.add(name)
 
     # 2. 文本中的 @昵称
-    text = event.get_plaintext()
-    for m in _MENTION_RE.finditer(text):
+    for m in _MENTION_RE.finditer(event.get_plaintext()):
         name = m.group(1).strip()
-        if not name:
+        if not name or name.lower() == "bot":
             continue
         if self_id is not None and name == self_id:
-            continue
-        if name.lower() == "bot":
             continue
         mentioned.add(name)
 
     return list(mentioned)
 
 
-# 所有群消息监听器
-all_messages = on_message(rule=Rule(lambda event: True), priority=100, block=False)
+all_messages = on_message(priority=100, block=False)
 
 
 @all_messages.handle()
 async def handle_all_messages(bot: Bot, event: GroupMessageEvent):
-    """收集所有群聊消息。
-
-    无向消息：直接存储
-    有向消息（@bot）：存储并触发 orchestrator 处理
-    """
+    """收集所有群聊消息：无向存储，有向触发编排器。"""
     if not isinstance(event, GroupMessageEvent):
         return
 
@@ -112,28 +109,28 @@ async def handle_all_messages(bot: Bot, event: GroupMessageEvent):
     sender = event.sender.nickname or str(event.user_id)
     group_id = str(event.group_id)
     is_directed = await _is_at_bot(event)
+
+    if _orchestrator is None:
+        # 业务组件尚未注入（启动中）：不丢消息，但明确告知
+        if is_directed:
+            await bot.send(event, "⏳ 机器人正在启动，请稍后再试")
+        return
+
+    if not is_directed:
+        _orchestrator.record_message(raw_msg, sender, group_id)
+        return
+
     mentions = await _extract_mentions(bot, event)
-
-    # 存储到图数据库
-    repo = RawMessageRepo()
-    repo.create(
-        content=raw_msg,
-        sender=sender,
-        group_id=group_id,
-        is_directed=is_directed,
-    )
-
-    logger.info(f"[listener] {'有向' if is_directed else '无向'}消息: {sender}: {raw_msg[:50]} mentions={mentions}")
-
-    # 有向消息：触发处理
-    if is_directed and _orchestrator:
-        try:
-            response = _orchestrator.on_directed_message(raw_msg, sender, group_id, mentions=mentions)
-            if response:
-                await bot.send(event, response)
-        except Exception as e:
-            logger.error(f"[listener] 处理消息出错: {e}", exc_info=True)
-            await bot.send(event, f"❌ 处理失败: {str(e)}")
+    logger.info(f"[listener] 有向消息: {sender}: {raw_msg[:50]} mentions={mentions}")
+    try:
+        response = await anyio.to_thread.run_sync(
+            lambda: _orchestrator.on_directed_message(raw_msg, sender, group_id, mentions)
+        )
+        if response:
+            await bot.send(event, response)
+    except Exception as e:
+        logger.error(f"[listener] 处理消息出错: {e}", exc_info=True)
+        await bot.send(event, "❌ 处理失败，请稍后再试")
 
 
 # ── 生命周期钩子 ────────────────────────────────────
@@ -146,16 +143,15 @@ except ValueError:
 
 
 if driver is not None:
+
     @driver.on_startup
     async def on_startup():
-        """应用启动时执行。"""
         logger.info("[bot] 插件层启动")
         if _scheduler:
             _scheduler.start()
 
     @driver.on_shutdown
     async def on_shutdown():
-        """应用关闭时执行。"""
         logger.info("[bot] 插件层关闭")
         if _scheduler:
             _scheduler.shutdown()

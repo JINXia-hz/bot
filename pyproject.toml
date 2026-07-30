@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bot"
-version = "0.1.0"
-description = "图数据库驱动的 QQ 群记账机器人 - 数据点/数据线/事件 模型"
+version = "0.2.0"
+description = "有向图记忆驱动的 QQ 群记账机器人"
 requires-python = ">=3.10"
 dependencies = [
     "nonebot2[fastapi]>=2.2.0",
@@ -14,6 +14,7 @@ dependencies = [
     "openai>=1.0.0",
     "apscheduler>=3.10.0",
     "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
     "python-dotenv>=1.0.0",
 ]
 
@@ -21,4 +22,32 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.23",
+    "httpx>=0.27",
+    "ruff>=0.6",
 ]
+
+[tool.setuptools]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF"]
+ignore = [
+    "E501",  # 行宽交给 formatter
+    # 中文文案/注释中的全角标点属正常表达
+    "RUF001", "RUF002", "RUF003",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI 的依赖注入惯用法
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Path"]

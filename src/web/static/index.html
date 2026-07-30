@@ -114,9 +114,9 @@
             ${card('活跃事件', stats.active_events, 'text-green-600')}
             ${card('事件总数', c.events, 'text-blue-600')}
             ${card('数据点', c.datapoints, 'text-purple-600')}
-            ${card('原始消息', c.rawmessages, 'text-yellow-600')}
-            ${card('格式语言', c.formallanguages, 'text-pink-600')}
-            ${card('行动日志', c.actionlogs, 'text-indigo-600')}
+            ${card('消息', c.messages, 'text-yellow-600')}
+            ${card('指令', c.instructions, 'text-pink-600')}
+            ${card('因果边', c.edges, 'text-indigo-600')}
           </div>
           <div class="bg-white rounded-lg shadow p-6">
             <h3 class="font-semibold mb-2">使用说明</h3>
@@ -124,7 +124,7 @@
               <li>事件管理：查看、结算、取消事件。</li>
               <li>数据点：浏览图数据库中所有 DataPoint 节点。</li>
               <li>消息流：查看原始群聊消息记录。</li>
-              <li>结算事件会生成 settlement_summary 数据点并标记事件为 settled。</li>
+              <li>结算事件会生成 settlement 节点并把事件状态推进为 settled。</li>
             </ul>
           </div>
         `;
