@@ -66,6 +66,21 @@ def setup_bot():
     orchestrator = Orchestrator()
     scheduler = Scheduler(orchestrator)
 
+    # 阶段 4：注入真正的群消息发送回调。
+    # 在 NoneBot 启动后通过 driver 拿到 Bot 实例，再调 bot.send_group_msg。
+    async def _send_to_group(group_id: str, message: str) -> None:
+        try:
+            bot = nonebot.get_bot()
+            await bot.call_action(
+                "send_group_msg",
+                group_id=int(group_id),
+                message=message,
+            )
+        except Exception as e:
+            logger.error(f"[bot] scheduler 发送群消息失败: {e}", exc_info=True)
+
+    scheduler.set_sender(_send_to_group)
+
     # 设置定时任务
     scheduler.setup(TARGET_GROUP_ID)
 

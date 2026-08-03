@@ -44,26 +44,57 @@ class DataPointRepo(BaseRepo):
         return did
 
     def get(self, dp_id: str) -> dict | None:
-        """获取单条数据点（payload 自动解析为 dict）。"""
-        result = self.execute(
-            "MATCH (dp:DataPoint {id: $id}) RETURN dp",
-            {"id": dp_id},
-        )
-        if result.has_next():
-            row = result.get_next()
-            node = dict(row[0])
-            node["payload"] = json.loads(node["payload"])
-            return node
-        return None
+        """获取单条数据点（payload 自动解析为 dict）。
+
+        .. deprecated:: 请用 ``QueryService.get_datapoint``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).get_datapoint(dp_id)
 
     def get_many(self, dp_ids: list[str]) -> list[dict]:
-        """批量获取数据点。"""
-        items = []
-        for did in dp_ids:
-            dp = self.get(did)
-            if dp:
-                items.append(dp)
-        return items
+        """批量获取数据点（单条 Cypher，避免 N+1）。
+
+        返回顺序与 ``dp_ids`` 一致；不存在的 id 会被跳过。
+        """
+        if not dp_ids:
+            return []
+        # kuzu 对 IN 列表有上限；分批以防 dp_ids 过大
+        out: dict[str, dict] = {}
+        batch = 500
+        for i in range(0, len(dp_ids), batch):
+            chunk = dp_ids[i:i + batch]
+            result = self.execute(
+                "MATCH (dp:DataPoint) WHERE dp.id IN $ids RETURN dp",
+                {"ids": chunk},
+            )
+            while result.has_next():
+                node = dict(result.get_next()[0])
+                node["payload"] = json.loads(node["payload"])
+                out[node["id"]] = node
+        # 按入参顺序返回
+        return [out[did] for did in dp_ids if did in out]
+
+    def mark_debt_settled(self, dp_id: str) -> None:
+        """把 debt dp 的 payload.status 标记为 ``settled``。
+
+        用于穿透还款流程：避免 ``global_debts_between`` 等查询重复返回
+        已被 debt_settled / residual debt 取代的原 debt dp。
+        注意：payload 仍是不可变审计记录；这里只更新其中的 status 字段，
+        而非整条 dp。
+        """
+        existing = self.get(dp_id)
+        if not existing:
+            return
+        payload = existing.get("payload", {})
+        if not isinstance(payload, dict):
+            payload = {}
+        if payload.get("status") == "settled":
+            return
+        payload["status"] = "settled"
+        self.execute(
+            "MATCH (dp:DataPoint {id: $id}) SET dp.payload = $payload",
+            {"id": dp_id, "payload": json.dumps(payload, ensure_ascii=False)},
+        )
 
     # ── 关系操作 ────────────────────────────────
 
@@ -94,55 +125,20 @@ class DataPointRepo(BaseRepo):
             "now": self.now(),
         })
 
-    def link_consumed(self, dp_id: str, log_id: str) -> None:
-        """建立 CONSUMED 关系：DataPoint → ActionLog（被行动消耗）。"""
-        self.execute("""
-            MATCH (dp:DataPoint {id: $dp_id})
-            MATCH (log:ActionLog {id: $log_id})
-            CREATE (dp)-[:CONSUMED]->(log)
-        """, {"dp_id": dp_id, "log_id": log_id})
-
-    def link_produced(self, log_id: str, dp_id: str) -> None:
-        """建立 PRODUCED 关系：ActionLog → DataPoint（行动产出数据点）。"""
-        self.execute("""
-            MATCH (log:ActionLog {id: $log_id})
-            MATCH (dp:DataPoint {id: $dp_id})
-            CREATE (log)-[:PRODUCED]->(dp)
-        """, {"log_id": log_id, "dp_id": dp_id})
-
-    # ── 图查询 ────────────────────────────────────
+    # ── 图查询（阶段 1：委托给 QueryService，避免重复实现） ─────
 
     def get_data_lines_for_event(self, event_id: str) -> list[dict]:
-        """查询某事件下的所有数据线（因果链）。"""
-        result = self.execute("""
-            MATCH (a:DataPoint)-[dl:DATA_LINE]->(b:DataPoint)
-            WHERE dl.event_id = $event_id
-            RETURN a.id AS from_id, a.dp_type AS from_type, a.user_name AS from_user,
-                   b.id AS to_id, b.dp_type AS to_type, b.user_name AS to_user,
-                   dl.action_log_id AS action_log_id, dl.created_at AS created_at
-            ORDER BY dl.created_at ASC
-        """, {"event_id": event_id})
-        lines = []
-        while result.has_next():
-            row = result.get_next()
-            lines.append({
-                "from_id": row[0], "from_type": row[1], "from_user": row[2],
-                "to_id": row[3], "to_type": row[4], "to_user": row[5],
-                "action_log_id": row[6], "created_at": row[7],
-            })
-        return lines
+        """查询某事件下的所有数据线（因果链）。
+
+        .. deprecated:: 请用 ``QueryService.event_data_lines``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).event_data_lines(event_id)
 
     def get_event_datapoints(self, event_id: str) -> list[dict]:
-        """查询某事件下所有数据点（通过 BELONGS_TO 关系）。"""
-        result = self.execute("""
-            MATCH (dp:DataPoint)-[:BELONGS_TO]->(e:Event {id: $event_id})
-            RETURN dp
-            ORDER BY dp.created_at ASC
-        """, {"event_id": event_id})
-        items = []
-        while result.has_next():
-            row = result.get_next()
-            node = dict(row[0])
-            node["payload"] = json.loads(node["payload"])
-            items.append(node)
-        return items
+        """查询某事件下所有数据点。
+
+        .. deprecated:: 请用 ``QueryService.event_datapoints``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).event_datapoints(event_id)

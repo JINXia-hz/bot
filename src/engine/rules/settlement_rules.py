@@ -104,3 +104,59 @@ def register(rb) -> None:
             }),
         ],
     ))
+
+    # ═══════════════════════════════════════════════
+    # 阶段 7：set_reminder（轻量提醒）
+    # ═══════════════════════════════════════════════
+
+    rb.register(Rule(
+        name="reminder_triggers_setup",
+        triggers=[
+            Clause.action("set_reminder", {
+                "user_name": Var("U"),
+                "content": Var("CT"),
+                "remind_at": Var("TM"),
+            }),
+        ],
+        conclusion=Fact("reminder_set", {
+            "user_name": Var("U"),
+            "content": Var("CT"),
+            "remind_at": Var("TM"),
+        }),
+        conditions=[
+            Clause.action("create_reminder", {
+                "user_name": Var("U"),
+                "content": Var("CT"),
+                "remind_at": Var("TM"),
+            }),
+        ],
+    ))
+
+    # ═══════════════════════════════════════════════
+    # 阶段 7：record_income（记收入）
+    # ═══════════════════════════════════════════════
+
+    rb.register(Rule(
+        name="income_triggers_posting",
+        triggers=[
+            Clause.action("record_income", {
+                "user_name": Var("U"),
+                "amount": Var("A"),
+                "note": Var("N"),
+            }),
+        ],
+        conclusion=Fact("income_posted", {
+            "user_name": Var("U"),
+            "amount": Var("A"),
+            "note": Var("N"),
+        }),
+        conditions=[
+            # 尝试匹配事件（若有则关联，无则独立）
+            Clause.action("record_income", {
+                "user_name": Var("U"),
+                "amount": Var("A"),
+                "note": Var("N"),
+                "category": Var("C"),
+            }),
+        ],
+    ))

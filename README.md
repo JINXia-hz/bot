@@ -20,18 +20,14 @@
 | **Event** | 管理容器（"块"） | 状态可切换 | "火锅局" → active / settled / cancelled |
 | **ActionLog** | 一次行动的审计记录 | 不可变 | 某次 record_expense 的执行记录 |
 
-### 1.2 七条关系（边）
+### 1.2 两条关系（边）
 
 ```
-RawMessage ──TRANSLATES_TO──→ FormalLanguage    "谁翻译的"
-FormalLanguage ──TRIGGERED──→ ActionLog        "谁触发的"
-ActionLog ──PRODUCED──→ DataPoint              "行动产出"
-DataPoint ──CONSUMED──→ ActionLog              "被行动消耗（输入）"
 DataPoint ──DATA_LINE──→ DataPoint             "因果关系链"
 DataPoint ──BELONGS_TO──→ Event                "归属于哪个事件"
-ActionLog ──GENERATED──→ FormalLanguage        "行动产出了什么回复"
-FormalLanguage ──MANAGES──→ Event              "管理者"
 ```
+
+> **精简说明**：原版有 8 条关系，但其中 6 条（`PRODUCED`/`CONSUMED`/`GENERATED`/`TRIGGERED`/`TRANSLATES_TO`/`MANAGES`）都是"只写不读"的审计边——代码中创建后从未通过它们查询。这些关联信息已改由列字段承载（`FormalLanguage.parent_message_id`、`parent_log_id`，以及 `DATA_LINE.action_log_id` 属性），图结构聚焦于真正参与业务查询的两条核心关系。
 
 ### 1.3 DataPoint 的数据线（DATA_LINE）
 
@@ -304,7 +300,7 @@ src/
 │
 ├── graph/                     # kuzu 图数据库层
 │   ├── connection.py          # 连接管理（单例）
-│   ├── schema.py              # DDL：5 张节点表 + 8 张关系表
+│   ├── schema.py              # DDL：5 张节点表 + 2 张关系表
 │   ├── base_repo.py           # 基类（execute / new_id / now）
 │   ├── data_point_repo.py     # DataPoint CRUD + 关系操作
 │   ├── event_repo.py          # Event CRUD + 生命周期

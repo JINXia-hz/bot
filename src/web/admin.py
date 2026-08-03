@@ -5,20 +5,22 @@
   - 事件列表与详情
   - 数据点浏览器
   - 原始消息流
-  - 事件手动结算 / 取消
+  - 事件手动结算 / 取消（阶段 3 起统一走 EventService）
 """
 
 import json
 import logging
+import os
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 
 from src.graph.connection import get_connection
 from src.graph.data_point_repo import DataPointRepo
 from src.graph.event_repo import EventRepo, EventStatus
-from src.engine.event_manager import EventManager
+from src.graph.query_service import QueryService
+from src.pipeline.event_service import EventService
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,42 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _ADMIN_HTML_PATH = _STATIC_DIR / "index.html"
+
+
+def _admin_token() -> str | None:
+    """读取 admin 鉴权 token（来自 .env 的 ADMIN_TOKEN）。
+
+    若未配置则返回 None（兼容无鉴权的本地开发场景，但阶段 6 起建议必配）。
+    """
+    return os.getenv("ADMIN_TOKEN") or None
+
+
+def _is_loopback(request: Request) -> bool:
+    """判断请求是否来自本地回环。"""
+    client = request.client
+    if client is None:
+        return False
+    return client.host in ("127.0.0.1", "::1", "localhost")
+
+
+async def _require_admin(request: Request) -> None:
+    """鉴权：若配置了 ADMIN_TOKEN，则请求需在 ``X-Admin-Token`` 头携带它；
+    否则只允许本地回环访问写操作。
+
+    读操作（GET）不做强制鉴权以兼容现有前端，仅对写操作（POST）生效。
+    """
+    token = _admin_token()
+    if token is not None:
+        provided = request.headers.get("X-Admin-Token", "")
+        if provided != token:
+            raise HTTPException(status_code=401, detail="Unauthorized: invalid admin token")
+        return
+    # 未配置 token：只允许本地回环
+    if not _is_loopback(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Admin writes are restricted to loopback unless ADMIN_TOKEN is set",
+        )
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -46,13 +84,13 @@ def health() -> dict:
 def stats() -> dict:
     """返回数据库统计信息。"""
     conn = get_connection()
+    qs = QueryService(conn)
     counts: dict[str, int] = {}
     for label in ("Event", "DataPoint", "RawMessage", "FormalLanguage", "ActionLog"):
         result = conn.execute(f"MATCH (n:{label}) RETURN COUNT(n) AS cnt")
         counts[f"{label.lower()}s"] = result.get_next()[0] if result.has_next() else 0
 
-    event_repo = EventRepo(conn)
-    active_count = len(event_repo.list_active())
+    active_count = len(qs.active_events())
 
     return {"counts": counts, "active_events": active_count}
 
@@ -79,62 +117,60 @@ def list_events(status: str | None = None) -> list[dict]:
 def get_event(event_id: str) -> dict:
     """获取单个事件详情，包括其数据点和数据线。"""
     conn = get_connection()
-    event_repo = EventRepo(conn)
-    dp_repo = DataPointRepo(conn)
+    qs = QueryService(conn)
 
-    event = event_repo.get(event_id)
+    event = qs.get_event(event_id)
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    datapoints = dp_repo.get_event_datapoints(event_id)
-    data_lines = dp_repo.get_data_lines_for_event(event_id)
+    datapoints = qs.event_datapoints(event_id)
+    data_lines = qs.event_data_lines(event_id)
     return {"event": event, "datapoints": datapoints, "data_lines": data_lines}
 
 
 @router.post("/api/events/{event_id}/settle")
-def settle_event(event_id: str) -> dict:
-    """手动结算事件：生成结算摘要并标记为 settled。"""
+async def settle_event(event_id: str, request: Request) -> dict:
+    """手动结算事件：统一走 EventService（与 bot 的 settle 同一逻辑）。"""
+    await _require_admin(request)
+
     conn = get_connection()
-    event_repo = EventRepo(conn)
-    dp_repo = DataPointRepo(conn)
+    try:
+        service = EventService(
+            event_repo=EventRepo(conn),
+            dp_repo=DataPointRepo(conn),
+            query_service=QueryService(conn),
+        )
+        result = service.settle(event_id)
+    except ValueError as e:
+        msg = str(e)
+        if "不存在" in msg:
+            raise HTTPException(status_code=404, detail=msg)
+        raise HTTPException(status_code=400, detail=msg)
 
-    event = event_repo.get(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail="Event not found")
-    if event.get("status") != EventStatus.ACTIVE:
-        raise HTTPException(status_code=400, detail="Event is not active")
-
-    dps = dp_repo.get_event_datapoints(event_id)
-    dls = dp_repo.get_data_lines_for_event(event_id)
-    summary = EventManager().generate_summary(event, dps, dls)
-
-    summary_dp_id = dp_repo.create(
-        dp_type="settlement_summary",
-        user_name="system",
-        payload=summary,
-        event_id=event_id,
-    )
-    dp_repo.link_to_event(summary_dp_id, event_id)
-    event_repo.settle(event_id, summary_dp_id)
-
-    logger.info(f"[admin] 手动结算事件 {event_id}: {event.get('title')}")
-    return {"success": True, "summary_dp_id": summary_dp_id, "summary": summary}
+    logger.info(f"[admin] 手动结算事件 {event_id}")
+    return {
+        "success": True,
+        "summary_dp_id": result["summary_dp_id"],
+        "summary": result["summary"],
+    }
 
 
 @router.post("/api/events/{event_id}/cancel")
-def cancel_event(event_id: str) -> dict:
-    """手动取消事件。"""
+async def cancel_event(event_id: str, request: Request) -> dict:
+    """手动取消事件：统一走 EventService。"""
+    await _require_admin(request)
+
     conn = get_connection()
-    event_repo = EventRepo(conn)
+    try:
+        service = EventService(event_repo=EventRepo(conn))
+        result = service.cancel(event_id)
+    except ValueError as e:
+        msg = str(e)
+        if "不存在" in msg:
+            raise HTTPException(status_code=404, detail=msg)
+        raise HTTPException(status_code=400, detail=msg)
 
-    event = event_repo.get(event_id)
-    if not event:
-        raise HTTPException(status_code=404, detail="Event not found")
-    if event.get("status") != EventStatus.ACTIVE:
-        raise HTTPException(status_code=400, detail="Event is not active")
-
-    event_repo.cancel(event_id)
-    logger.info(f"[admin] 手动取消事件 {event_id}: {event.get('title')}")
+    logger.info(f"[admin] 手动取消事件 {event_id}")
     return {"success": True}
 
 

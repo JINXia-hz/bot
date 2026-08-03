@@ -82,15 +82,21 @@ _SYSTEM_PROMPT_NL_TO_FL = """你是一个群聊记账助手的指令解析器。
   - category 是支出类别（如 餐饮、交通、娱乐），如无法判断填"其他"。
   - note 用于匹配事件，应包含事件关键词（如"火锅局""晚上吃饭"），不要用"title"字段。
 - record_income: 记收入
-  params: {user_name, amount, note}
-- split_bill: 发起 AA
-  params: {user_name, title, total, people: [str]}
-- pay_bill: 付款
-  params: {user_name, title}
+  params: {user_name, amount, note, category?}
+  与 record_expense 对称，但用于记录用户收到的钱（如报销、退款、工资）。
+- repay: 还款（穿透跨事件，溢出填补）
+  params: {debtor, creditor, amount}
+  当用户说"我还XX多少""XX还了我多少"时使用。系统会按金额升序逐一清偿
+  该 debtor 欠 creditor 的所有活跃事件债务，溢出部分自动转为反向 credit。
 - set_reminder: 设提醒
   params: {user_name, content, remind_at (ISO时间)}
-- add_reservation: 预定
+  单人单时点的轻量提醒。remind_at 到期时 bot 会自动在群里提醒。
+- add_reservation: 预定（多人活动约定）
   params: {user_name, title, content, time (ISO时间), people: [str]}
+  与 set_reminder 区别：reservation 涉及多人、关联事件、会创建个人预定。
+
+**已移除的指令**（请勿产出）：``split_bill``、``pay_bill``。
+若用户意图对应这些（如"AA 分账"），用 record_expense 逐笔记账即可。
 
 ## 事件管理规则（重要）
 

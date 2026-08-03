@@ -120,28 +120,35 @@ class RawMessageRepo(BaseRepo):
 
     def list_by_senders(self, group_id: str, senders: list[str],
                         limit_each: int = 15) -> dict[str, list[dict]]:
-        """按发言者分别追溯最近 N 条消息。
+        """按发言者分别追溯最近 N 条消息（单条 Cypher，避免 N+1）。
 
         用于上下文精简化：了解每个参与者的最近发言动向。
 
         Returns:
-            {sender_name: [msg_dict, ...]}
+            {sender_name: [msg_dict, ...]}（每个 sender 最多 limit_each 条，按时间正序）
         """
-        result_map: dict[str, list[dict]] = {}
-        for sender in senders:
-            if not sender:
-                continue
-            r = self.execute("""
-                MATCH (m:RawMessage)
-                WHERE m.group_id = $gid AND m.sender = $sender
-                RETURN m
-                ORDER BY m.timestamp DESC
-                LIMIT $limit
-            """, {"gid": group_id, "sender": sender, "limit": limit_each})
-            msgs = []
-            while r.has_next():
-                msgs.append(dict(r.get_next()[0]))
-            result_map[sender] = list(reversed(msgs))
+        if not senders:
+            return {}
+        result_map: dict[str, list[dict]] = {s: [] for s in senders if s}
+        # 单条 Cypher 取每个 sender 最近 limit_each 条，然后 Python 端按 sender 分组
+        result = self.execute("""
+            MATCH (m:RawMessage)
+            WHERE m.group_id = $gid AND m.sender IN $senders
+            RETURN m
+            ORDER BY m.timestamp DESC
+        """, {"gid": group_id, "senders": [s for s in senders if s]})
+
+        # Python 端按 sender 分组，每组保留最近 limit_each 条
+        buckets: dict[str, list[dict]] = {s: [] for s in senders if s}
+        while result.has_next():
+            node = dict(result.get_next()[0])
+            sender = node.get("sender", "")
+            if sender in buckets and len(buckets[sender]) < limit_each:
+                buckets[sender].append(node)
+
+        # 反转为正序
+        for sender in buckets:
+            result_map[sender] = list(reversed(buckets[sender]))
         return result_map
 
     def cleanup_old_undirected(self, retention_minutes: int = 60) -> int:

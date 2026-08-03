@@ -110,81 +110,23 @@ class FormalLanguageRepo(BaseRepo):
         return items
 
     def list_pending_instructions(self) -> list[dict]:
-        """获取所有待执行的指令（非输出类）。"""
-        result = self.execute("""
-            MATCH (fl:FormalLanguage {status: $status})
-            WHERE fl.category IN [$cat_event, $cat_instr]
-            RETURN fl
-            ORDER BY fl.created_at ASC
-        """, {
-            "status": FLStatus.PENDING,
-            "cat_event": FLCategory.EVENT_MANAGEMENT,
-            "cat_instr": FLCategory.GENERAL_INSTRUCTION,
-        })
-        items = []
-        while result.has_next():
-            row = result.get_next()
-            node = dict(row[0])
-            node["payload"] = json.loads(node["payload"])
-            items.append(node)
-        return items
+        """获取所有待执行的指令（非输出类）。
+
+        .. deprecated:: 请用 ``QueryService.pending_instructions``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).pending_instructions()
 
     def list_due_scheduled(self) -> list[dict]:
-        """查询所有到期的定时回复 FL（SCHEDULED 且 schedule_at <= now）。
+        """查询所有到期的定时回复 FL。
 
-        schedule_at 存储在 payload 中。
+        .. deprecated:: 请用 ``QueryService.due_scheduled_fls``。
         """
-        result = self.execute("""
-            MATCH (fl:FormalLanguage {status: $status})
-            RETURN fl
-            ORDER BY fl.created_at ASC
-        """, {"status": FLStatus.SCHEDULED})
-        items = []
-        from datetime import datetime, timezone
-        now = datetime.now(timezone.utc).isoformat()
-        while result.has_next():
-            row = result.get_next()
-            node = dict(row[0])
-            node["payload"] = json.loads(node["payload"])
-            schedule_at = node["payload"].get("schedule_at", "")
-            if schedule_at and schedule_at <= now:
-                items.append(node)
-        return items
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).due_scheduled_fls()
 
-    # ── 关系操作 ────────────────────────────────
-
-    def link_to_message(self, fl_id: str, message_id: str) -> None:
-        """建立 TRANSLATES_TO 关系：RawMessage → FormalLanguage。"""
-        self.execute("""
-            MATCH (m:RawMessage {id: $msg_id})
-            MATCH (fl:FormalLanguage {id: $fl_id})
-            CREATE (m)-[:TRANSLATES_TO]->(fl)
-        """, {"msg_id": message_id, "fl_id": fl_id})
-
-    def link_to_event(self, fl_id: str, event_id: str) -> None:
-        """建立 MANAGES 关系：FormalLanguage → Event（事件管理指令）。"""
-        self.execute("""
-            MATCH (fl:FormalLanguage {id: $fl_id})
-            MATCH (e:Event {id: $event_id})
-            CREATE (fl)-[:MANAGES]->(e)
-        """, {"fl_id": fl_id, "event_id": event_id})
-
-    def link_triggered_action(self, fl_id: str, log_id: str, event_id: str | None = None) -> None:
-        """建立 TRIGGERED 关系：FormalLanguage → ActionLog。"""
-        self.execute("""
-            MATCH (fl:FormalLanguage {id: $fl_id})
-            MATCH (log:ActionLog {id: $log_id})
-            CREATE (fl)-[:TRIGGERED {event_id: $event_id}]->(log)
-        """, {
-            "fl_id": fl_id,
-            "log_id": log_id,
-            "event_id": event_id or "",
-        })
-
-    def link_generated_by(self, fl_id: str, log_id: str) -> None:
-        """建立 GENERATED 关系：ActionLog → FormalLanguage（行动产出 FL）。"""
-        self.execute("""
-            MATCH (log:ActionLog {id: $log_id})
-            MATCH (fl:FormalLanguage {id: $fl_id})
-            CREATE (log)-[:GENERATED]->(fl)
-        """, {"log_id": log_id, "fl_id": fl_id})
+    # 关系操作已在方案 B 精简中删除（TRANSLATES_TO / MANAGES / TRIGGERED /
+    # GENERATED 这 4 条关系均为"只写不读"，关联信息改由列字段承载：
+    #   - parent_message_id 列：FL ← RawMessage 的关联
+    #   - parent_log_id 列：FL ← ActionLog 的关联
+    # 需要时直接按字段查询，不再走图遍历）。

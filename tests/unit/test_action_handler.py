@@ -7,9 +7,16 @@ from src.engine.action_handler import ActionHandler
 
 
 class MockEngine:
-    """模拟 InferenceEngine，只收集 ops。"""
+    """模拟 InferenceEngine，只收集 ops。
+
+    提供 emit_op 公开接口与 searcher 占位，与真实引擎契约一致。
+    """
     def __init__(self):
         self._ops = []
+        self.searcher = None
+
+    def emit_op(self, op):
+        self._ops.append(op)
 
 
 class TestActionHandler:

@@ -17,6 +17,19 @@ logger = logging.getLogger(__name__)
 # 全局 orchestrator 引用，在 bot.py 启动时注入
 _orchestrator = None
 _scheduler = None
+# 模块级单例 repo（延迟初始化，避免 import 时立即连接 DB）
+_raw_msg_repo: RawMessageRepo | None = None
+
+
+def _get_raw_msg_repo() -> RawMessageRepo:
+    """延迟获取模块级 RawMessageRepo 单例。
+
+    替代原版"每条消息 new 一个 RawMessageRepo()"的反模式。
+    """
+    global _raw_msg_repo
+    if _raw_msg_repo is None:
+        _raw_msg_repo = RawMessageRepo()
+    return _raw_msg_repo
 
 
 def inject(orchestrator, scheduler) -> None:
@@ -99,8 +112,9 @@ all_messages = on_message(rule=Rule(lambda event: True), priority=100, block=Fal
 async def handle_all_messages(bot: Bot, event: GroupMessageEvent):
     """收集所有群聊消息。
 
-    无向消息：直接存储
-    有向消息（@bot）：存储并触发 orchestrator 处理
+    无向消息：存储到图数据库
+    有向消息（@bot）：仅触发 orchestrator 处理（orchestrator 自己负责存储，
+                    避免阶段 0 发现的"重复存储 Bug #2"）
     """
     if not isinstance(event, GroupMessageEvent):
         return
@@ -114,26 +128,30 @@ async def handle_all_messages(bot: Bot, event: GroupMessageEvent):
     is_directed = await _is_at_bot(event)
     mentions = await _extract_mentions(bot, event)
 
-    # 存储到图数据库
-    repo = RawMessageRepo()
-    repo.create(
-        content=raw_msg,
-        sender=sender,
-        group_id=group_id,
-        is_directed=is_directed,
-    )
-
-    logger.info(f"[listener] {'有向' if is_directed else '无向'}消息: {sender}: {raw_msg[:50]} mentions={mentions}")
-
-    # 有向消息：触发处理
-    if is_directed and _orchestrator:
-        try:
-            response = _orchestrator.on_directed_message(raw_msg, sender, group_id, mentions=mentions)
-            if response:
-                await bot.send(event, response)
-        except Exception as e:
-            logger.error(f"[listener] 处理消息出错: {e}", exc_info=True)
-            await bot.send(event, f"❌ 处理失败: {str(e)}")
+    if is_directed:
+        # 有向消息：仅交给 orchestrator（它内部会存储）
+        logger.info(f"[listener] 有向消息: {sender}: {raw_msg[:50]} mentions={mentions}")
+        if _orchestrator:
+            try:
+                response = _orchestrator.on_directed_message(
+                    raw_msg, sender, group_id, mentions=mentions,
+                )
+                if response:
+                    await bot.send(event, response)
+            except Exception as e:
+                logger.error(f"[listener] 处理消息出错: {e}", exc_info=True)
+                # 阶段 3：净化错误文案，不暴露异常细节给群聊
+                from src.pipeline.replies import ReplyTemplates as R
+                await bot.send(event, R.processing_failed())
+    else:
+        # 无向消息：listener 负责存储
+        _get_raw_msg_repo().create(
+            content=raw_msg,
+            sender=sender,
+            group_id=group_id,
+            is_directed=False,
+        )
+        logger.info(f"[listener] 无向消息: {sender}: {raw_msg[:50]}")
 
 
 # ── 生命周期钩子 ────────────────────────────────────

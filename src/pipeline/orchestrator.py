@@ -8,7 +8,8 @@
 
 import json
 import logging
-from src.graph.base_repo import BaseRepo
+import re
+
 from src.graph.raw_message_repo import RawMessageRepo
 from src.graph.formal_language_repo import (
     FormalLanguageRepo, FLSource, FLCategory, FLStatus,
@@ -23,6 +24,8 @@ from src.engine.rule_engine import Fact, Var
 from src.engine.graph_searcher import GraphSearcher
 from src.engine.inference import InferenceEngine
 from src.engine.rules import get_rule_base
+from src.pipeline.event_service import EventService
+from src.pipeline.replies import ReplyTemplates as R
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +54,13 @@ class Orchestrator:
         self.rule_base = get_rule_base()
         self.inference = InferenceEngine(self.rule_base, self.graph_searcher)
 
-        self._base = BaseRepo()
+        # 领域服务（阶段 3：统一 settle/cancel 逻辑）
+        self.event_service = EventService(
+            event_repo=self.event_repo,
+            dp_repo=self.dp_repo,
+            query_service=self.graph_searcher,
+            event_manager=self.event_mgr,
+        )
 
     # ═══════════════════════════════════════════════════
     # 实时消息处理
@@ -76,8 +85,6 @@ class Orchestrator:
         Args:
             mentions: 消息中 @ 的用户列表（qq 号），用于自动加入事件参与者。
         """
-        import os
-
         # 1. 存储有向消息
         msg_id = self.raw_msg.create(
             content=content, sender=sender, group_id=group_id, is_directed=True,
@@ -164,7 +171,7 @@ class Orchestrator:
                 category=category,
                 parent_message_id=msg_id,
             )
-            self.fl_repo.link_to_message(fl_id, msg_id)
+            # 方案 B：TRANSLATES_TO 关系已删，关联由 parent_message_id 列字段承载
             fl_ids.append(fl_id)
 
         # 逐条执行：注入推理引擎前向链
@@ -267,8 +274,6 @@ class Orchestrator:
         流程：FL → Fact → 前向链 → collect_ops → 落地
         返回：即时回复文本
         """
-        import re
-
         mentions = mentions or []
         op = fl_payload.get("op", "")
         params = dict(fl_payload.get("params", {}))
@@ -308,13 +313,14 @@ class Orchestrator:
             if op_type == "create_dp":
                 dp_id = self._exec_create_dp(op_dict, fl_id, msg_id, log_id)
                 event_id = op_dict.get("event_id")
-                # 如果有 event_id 且无 log_id，创建一个
+                # 如果有 event_id 且无 log_id，创建一个（ActionLog 节点仍写入做审计）
                 if not log_id and event_id:
                     log_id = self.log_repo.create(
                         event_id=event_id,
                         action_summary=f"{op}: {params}",
                     )
-                    self.fl_repo.link_triggered_action(fl_id, log_id, event_id)
+                    # 方案 B：TRIGGERED 关系已删，FL ↔ Log 关联改由
+                    # FormalLanguage.parent_log_id 列字段承载（create 时已写入）
                 # 记账时，把消息中 @ 的人也加入事件参与者
                 if event_id and op_dict.get("dp_type") == "expense":
                     event = self.event_repo.get(event_id) or {}
@@ -323,6 +329,10 @@ class Orchestrator:
 
             elif op_type == "link":
                 self._exec_link(op_dict)
+
+            elif op_type == "mark_debt_settled":
+                # 穿透还款：把原 debt dp 的 status 标记为 settled，避免重复返回
+                self.dp_repo.mark_debt_settled(op_dict.get("dp_id", ""))
 
             elif op_type == "create_event":
                 created_by = op_dict.get("created_by", "system")
@@ -344,29 +354,26 @@ class Orchestrator:
             elif op_type == "settle_event":
                 eid = op_dict.get("event_id", "")
                 if eid:
-                    # 生成结算摘要
-                    dps = self.dp_repo.get_event_datapoints(eid)
-                    dls = self.dp_repo.get_data_lines_for_event(eid)
-                    event = self.event_repo.get(eid) or {}
-                    summary = self.event_mgr.generate_summary(event, dps, dls)
-                    summary_dp_id = self.dp_repo.create(
-                        dp_type="settlement_summary",
-                        user_name="system",
-                        payload=summary,
-                        event_id=eid,
-                    )
-                    self.dp_repo.link_to_event(summary_dp_id, eid)
-                    self.event_repo.settle(eid, summary_dp_id)
-                    immediate_replies.append(
-                        f"📋 事件「{op_dict.get('title', eid)}」已结算！"
-                        f"{len(summary['participants'])} 人参与"
-                    )
+                    # 阶段 3：统一走 EventService.settle（消除三处复制）
+                    try:
+                        result = self.event_service.settle(eid)
+                        immediate_replies.append(
+                            R.event_settled(
+                                op_dict.get("title", eid),
+                                len(result["summary"]["participants"]),
+                            )
+                        )
+                    except ValueError as e:
+                        logger.warning(f"[orchestrator] settle 失败: {e}")
 
             elif op_type == "cancel_event":
                 eid = op_dict.get("event_id", "")
                 if eid:
-                    self.event_repo.cancel(eid)
-                    immediate_replies.append(f"事件「{eid}」已取消")
+                    try:
+                        result = self.event_service.cancel(eid)
+                        immediate_replies.append(R.event_cancelled(result["title"]))
+                    except ValueError as e:
+                        logger.warning(f"[orchestrator] cancel 失败: {e}")
 
             elif op_type == "create_fl":
                 payload = op_dict.get("payload", {})
@@ -393,8 +400,8 @@ class Orchestrator:
                     if nl:
                         immediate_replies.append(nl)
 
-                if log_id:
-                    self.fl_repo.link_generated_by(fl_id_created, log_id)
+                # 方案 B：GENERATED 关系已删，FL ↔ Log 关联由
+                # parent_log_id 列字段承载（create 时已写入）
 
             elif op_type == "action":
                 # 纯计算/副作用 action，已在 ActionHandler 中处理
@@ -422,13 +429,13 @@ class Orchestrator:
             dp_id=dp_id,
         )
 
-        # 关联到事件
+        # 关联到事件（BELONGS_TO 关系，核心保留）
         if event_id:
             self.dp_repo.link_to_event(created_id, event_id)
 
-        # 关联到 ActionLog
-        if log_id:
-            self.dp_repo.link_produced(log_id, created_id)
+        # 方案 B：PRODUCED 关系已删除。"dp 由哪个 action 产出"的溯源
+        # 改由 DATA_LINE.action_log_id 属性承载（如该 dp 是后续 dp 的
+        # 因果前驱，DATA_LINE 会带上 log_id）。
 
         logger.info(f"[orchestrator] 创建数据点 {created_id}: {dp_type}")
         return created_id
@@ -497,29 +504,21 @@ class Orchestrator:
                 eid = op_dict.get("event_id", "")
                 if eid:
                     try:
-                        dps = self.dp_repo.get_event_datapoints(eid)
-                        dls = self.dp_repo.get_data_lines_for_event(eid)
-                        event = self.event_repo.get(eid) or {}
-                        summary = self.event_mgr.generate_summary(event, dps, dls)
-                        summary_dp_id = self.dp_repo.create(
-                            dp_type="settlement_summary",
-                            user_name="system",
-                            payload=summary,
-                            event_id=eid,
-                        )
-                        self.dp_repo.link_to_event(summary_dp_id, eid)
-                        self.event_repo.settle(eid, summary_dp_id)
+                        result = self.event_service.settle(eid)
                         messages.append(
-                            f"📋 事件「{event.get('title', eid)}」已自动结算！"
-                            f"共 {summary['total_datapoints']} 个数据点"
+                            R.event_auto_settled(
+                                result["title"],
+                                result["summary"]["total_datapoints"],
+                            )
                         )
+                    except ValueError as e:
+                        logger.warning(f"[orchestrator] 自动 settle 跳过: {e}")
                     except Exception as e:
                         logger.error(f"[orchestrator] 自动结算失败: {e}", exc_info=True)
 
             elif op_dict.get("type") == "create_fl":
                 payload = op_dict.get("payload", {})
                 reply_type = op_dict.get("reply_type", "immediate")
-                schedule_at = op_dict.get("schedule_at")
 
                 if reply_type == "immediate":
                     nl = self.translator.fl_to_nl(payload)

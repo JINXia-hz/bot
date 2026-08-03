@@ -1,18 +1,31 @@
 """kuzu 图数据库 Schema 定义。
 
-定义了五大核心数据类型的节点表和关系表：
-  - DataPoint     不可变状态单元
+精简后的核心模型：5 节点 + 2 关系。
+
+节点表（5）：
+  - DataPoint     不可变状态单元（核心业务数据）
   - Event         管理容器（块）
-  - ActionLog     每次行动的不可变记录
+  - ActionLog     行动的轻量审计记录（纯字段，不参与图遍历）
   - FormalLanguage 结构化指令/待输出内容
   - RawMessage    群聊原始消息
+
+关系表（2）：
+  - DATA_LINE     DataPoint → DataPoint（因果追溯链，核心）
+  - BELONGS_TO    DataPoint → Event（归属关系，核心）
+
+历史说明（方案 B 精简）：
+  原版的 8 条关系中，PRODUCED / CONSUMED / GENERATED / TRIGGERED /
+  TRANSLATES_TO / MANAGES 这 6 条都是"只写不读"的审计边。它们的关联
+  信息已经由列字段承载（FormalLanguage.parent_log_id / parent_message_id，
+  DATA_LINE.action_log_id 属性）。删除它们让图结构聚焦于真正参与业务
+  查询的两条核心关系。
 """
 
 from kuzu import Connection
 
 
 DDL_STATEMENTS = [
-    # ── 节点表 ──────────────────────────────
+    # ── 节点表 ──────────────────────────────────────
     """
     CREATE NODE TABLE IF NOT EXISTS DataPoint (
         id STRING PRIMARY KEY,
@@ -66,7 +79,7 @@ DDL_STATEMENTS = [
         timestamp TIMESTAMP
     )
     """,
-    # ── 关系表 ──────────────────────────────
+    # ── 关系表（仅保留两条核心关系） ────────────────
     """
     CREATE REL TABLE IF NOT EXISTS DATA_LINE (
         FROM DataPoint TO DataPoint,
@@ -78,37 +91,6 @@ DDL_STATEMENTS = [
     """
     CREATE REL TABLE IF NOT EXISTS BELONGS_TO (
         FROM DataPoint TO Event
-    )
-    """,
-    """
-    CREATE REL TABLE IF NOT EXISTS PRODUCED (
-        FROM ActionLog TO DataPoint
-    )
-    """,
-    """
-    CREATE REL TABLE IF NOT EXISTS CONSUMED (
-        FROM DataPoint TO ActionLog
-    )
-    """,
-    """
-    CREATE REL TABLE IF NOT EXISTS GENERATED (
-        FROM ActionLog TO FormalLanguage
-    )
-    """,
-    """
-    CREATE REL TABLE IF NOT EXISTS TRANSLATES_TO (
-        FROM RawMessage TO FormalLanguage
-    )
-    """,
-    """
-    CREATE REL TABLE IF NOT EXISTS TRIGGERED (
-        FROM FormalLanguage TO ActionLog,
-        event_id STRING
-    )
-    """,
-    """
-    CREATE REL TABLE IF NOT EXISTS MANAGES (
-        FROM FormalLanguage TO Event
     )
     """,
 ]

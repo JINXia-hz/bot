@@ -126,21 +126,6 @@ def register(rb) -> None:
         ],
     ))
 
-    # ── 后向链：全局欠款汇总 ─────────────────────────
-
-    rb.register(Rule(
-        name="global_debt_query",
-        conclusion=Fact("global_debt", {
-            "person": Var("P"),
-            "total_owe": Var("TO"),
-            "total_owed": Var("TR"),
-            "net": Var("N"),
-        }),
-        conditions=[
-            Clause.graph("global_owes_summary", {"user_name": Var("P")}, Var("Summary")),
-        ],
-    ))
-
     # ═══════════════════════════════════════════════
     # 前向链：AA 分摊（split_bill）
     # ═══════════════════════════════════════════════

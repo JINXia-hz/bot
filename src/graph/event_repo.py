@@ -64,7 +64,7 @@ class EventRepo(BaseRepo):
             "status": EventStatus.ACTIVE,
             "trigger_type": trigger_type,
             "auto_settle_at": auto_val,
-            "settled_at": now,
+            "settled_at": None,
             "summary_dp_id": "",
             "created_by": created_by,
             "now": now,
@@ -72,14 +72,12 @@ class EventRepo(BaseRepo):
         return eid
 
     def get(self, event_id: str) -> dict | None:
-        """获取单个事件。"""
-        result = self.execute(
-            "MATCH (e:Event {id: $id}) RETURN e",
-            {"id": event_id},
-        )
-        if result.has_next():
-            return dict(result.get_next()[0])
-        return None
+        """获取单个事件。
+
+        .. deprecated:: 请用 ``QueryService.get_event``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).get_event(event_id)
 
     def settle(self, event_id: str, summary_dp_id: str) -> None:
         """结算事件：设置状态为 settled，关联统合数据点。"""
@@ -122,49 +120,30 @@ class EventRepo(BaseRepo):
             return parsed
         raise TypeError(f"不支持的时间类型: {type(value)}")
 
-    # ── 查询 ────────────────────────────────────
+    # ── 查询（阶段 1：委托给 QueryService，避免重复实现） ─────
 
     def list_active(self) -> list[dict]:
-        """查询所有活跃中的事件。"""
-        result = self.execute("""
-            MATCH (e:Event {status: $status})
-            RETURN e
-            ORDER BY e.created_at ASC
-        """, {"status": EventStatus.ACTIVE})
-        events = []
-        while result.has_next():
-            events.append(dict(result.get_next()[0]))
-        return events
+        """查询所有活跃事件。
+
+        .. deprecated::
+            查询逻辑已统一到 ``QueryService.active_events``。本方法保留以兼容
+            上层调用，新代码请直接用 ``QueryService``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).active_events()
 
     def list_active_by_user(self, user_name: str) -> list[dict]:
-        """查询某用户参与的活跃事件。"""
-        result = self.execute("""
-            MATCH (e:Event {status: $status})
-            MATCH (dp:DataPoint)-[:BELONGS_TO]->(e)
-            WHERE dp.user_name = $user_name
-            RETURN DISTINCT e
-            ORDER BY e.created_at ASC
-        """, {
-            "status": EventStatus.ACTIVE,
-            "user_name": user_name,
-        })
-        events = []
-        while result.has_next():
-            events.append(dict(result.get_next()[0]))
-        return events
+        """查询某用户参与的活跃事件。
+
+        .. deprecated:: 请用 ``QueryService.user_active_events``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).user_active_events(user_name)
 
     def get_due_events(self) -> list[dict]:
-        """查询所有需要自动结算的事件（auto_settle_at <= now 且仍为 active）。"""
-        result = self.execute("""
-            MATCH (e:Event {status: $status})
-            WHERE e.auto_settle_at <> '' AND e.auto_settle_at <= $now
-            RETURN e
-            ORDER BY e.auto_settle_at ASC
-        """, {
-            "status": EventStatus.ACTIVE,
-            "now": self.now(),
-        })
-        events = []
-        while result.has_next():
-            events.append(dict(result.get_next()[0]))
-        return events
+        """查询所有需要自动结算的事件。
+
+        .. deprecated:: 请用 ``QueryService.event_due_for_settle``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).event_due_for_settle()

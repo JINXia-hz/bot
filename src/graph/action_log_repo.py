@@ -1,14 +1,39 @@
-"""ActionLog Repository - 行动日志的存取。"""
+"""ActionLog Repository - 行动日志的存取。
 
-from src.graph.base_repo import BaseRepo
+方案 B 精简后：本类只保留纯 CRUD。原 PRODUCED/CONSUMED/GENERATED/TRIGGERED
+四条关系遍历查询已随关系表一同删除（只写不读）。
+
+如需追溯"某个 dp 由哪次行动产出"，用 DATA_LINE.action_log_id 属性溯源；
+如需"某个 FL 由哪个 action 产出"，用 FormalLanguage.parent_log_id 列字段查。
+"""
 
 
-class ActionLogRepo(BaseRepo):
-    """ActionLog 节点表 CRUD。"""
+class ActionLogRepo:
+    """ActionLog 节点表 CRUD（已不继承 BaseRepo，仅做字段写入）。"""
 
-    def create(self, event_id: str | None = None,
-               action_summary: str = "",
-               log_id: str | None = None) -> str:
+    def __init__(self, conn=None):
+        # 延迟 import 避免循环
+        if conn is None:
+            from src.graph.connection import get_connection
+            conn = get_connection()
+        self.conn = conn
+
+    def execute(self, query, params=None):
+        if params is None:
+            params = {}
+        return self.conn.execute(query, params)
+
+    @staticmethod
+    def new_id():
+        from src.graph.base_repo import _new_id
+        return _new_id()
+
+    @staticmethod
+    def now():
+        from src.graph.base_repo import _now_dt
+        return _now_dt()
+
+    def create(self, event_id=None, action_summary="", log_id=None):
         """创建一条行动日志。
 
         Args:
@@ -35,7 +60,7 @@ class ActionLogRepo(BaseRepo):
         })
         return lid
 
-    def get(self, log_id: str) -> dict | None:
+    def get(self, log_id):
         """获取单条行动日志。"""
         result = self.execute(
             "MATCH (log:ActionLog {id: $id}) RETURN log",
@@ -45,76 +70,10 @@ class ActionLogRepo(BaseRepo):
             return dict(result.get_next()[0])
         return None
 
-    def get_logs_for_event(self, event_id: str) -> list[dict]:
-        """查询某事件的所有行动日志（按时间排序）。"""
-        result = self.execute("""
-            MATCH (log:ActionLog {event_id: $event_id})
-            RETURN log
-            ORDER BY log.created_at ASC
-        """, {"event_id": event_id})
-        logs = []
-        while result.has_next():
-            logs.append(dict(result.get_next()[0]))
-        return logs
+    def get_logs_for_event(self, event_id):
+        """查询某事件的所有行动日志（按 event_id 字段查）。
 
-    # ── 图查询：行动产生的数据点和数据线 ──────────
-
-    def get_produced_datapoints(self, log_id: str) -> list[dict]:
-        """查询某行动产出的所有数据点。"""
-        import json
-        result = self.execute("""
-            MATCH (log:ActionLog {id: $log_id})-[:PRODUCED]->(dp:DataPoint)
-            RETURN dp
-            ORDER BY dp.created_at ASC
-        """, {"log_id": log_id})
-        items = []
-        while result.has_next():
-            node = dict(result.get_next()[0])
-            node["payload"] = json.loads(node["payload"])
-            items.append(node)
-        return items
-
-    def get_consumed_datapoints(self, log_id: str) -> list[dict]:
-        """查询某行动消耗（输入）的所有数据点。"""
-        import json
-        result = self.execute("""
-            MATCH (dp:DataPoint)-[:CONSUMED]->(log:ActionLog {id: $log_id})
-            RETURN dp
-            ORDER BY dp.created_at ASC
-        """, {"log_id": log_id})
-        items = []
-        while result.has_next():
-            node = dict(result.get_next()[0])
-            node["payload"] = json.loads(node["payload"])
-            items.append(node)
-        return items
-
-    def get_generated_fls(self, log_id: str) -> list[dict]:
-        """查询某行动产出的格式语言。"""
-        import json
-        result = self.execute("""
-            MATCH (log:ActionLog {id: $log_id})-[:GENERATED]->(fl:FormalLanguage)
-            RETURN fl
-            ORDER BY fl.created_at ASC
-        """, {"log_id": log_id})
-        items = []
-        while result.has_next():
-            node = dict(result.get_next()[0])
-            node["payload"] = json.loads(node["payload"])
-            items.append(node)
-        return items
-
-    def get_triggering_fls(self, log_id: str) -> list[dict]:
-        """查询是哪些格式语言触发了该行动。"""
-        import json
-        result = self.execute("""
-            MATCH (fl:FormalLanguage)-[:TRIGGERED]->(log:ActionLog {id: $log_id})
-            RETURN fl
-            ORDER BY fl.created_at ASC
-        """, {"log_id": log_id})
-        items = []
-        while result.has_next():
-            node = dict(result.get_next()[0])
-            node["payload"] = json.loads(node["payload"])
-            items.append(node)
-        return items
+        .. deprecated:: 请用 ``QueryService.logs_for_event``。
+        """
+        from src.graph.query_service import QueryService
+        return QueryService(self.conn).logs_for_event(event_id)

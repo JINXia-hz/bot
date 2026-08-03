@@ -92,7 +92,7 @@ class TestEngineInternals:
 
     def test_match_triggers(self, engine):
         """验证 trigger 匹配正确。"""
-        matched = engine._match_triggers(Fact("record_expense", {
+        matched = engine._match_triggers_with_binding(Fact("record_expense", {
             "user_name": "张三", "amount": 100,
             "category": "餐", "note": "火锅局",
         }))

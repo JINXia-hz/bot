@@ -10,8 +10,26 @@ from src.graph.raw_message_repo import RawMessageRepo
 
 @pytest.fixture
 def admin_client(temp_db_conn, monkeypatch):
-    """提供已挂载管理后台路由的 TestClient，数据库指向临时内存库。"""
+    """提供已挂载管理后台路由的 TestClient，数据库指向临时内存库。
+
+    阶段 3 起写操作需鉴权（X-Admin-Token 或本地回环）。测试通过设置
+    ADMIN_TOKEN 让客户端在请求头中携带，绕过回环限制。
+    """
     monkeypatch.setattr("src.web.admin.get_connection", lambda: temp_db_conn)
+    monkeypatch.setenv("ADMIN_TOKEN", "test-secret")
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    # 注入默认 headers（fastapi TestClient 支持 headers 参数）
+    client.headers.update({"X-Admin-Token": "test-secret"})
+    return client
+
+
+@pytest.fixture
+def unauth_client(temp_db_conn, monkeypatch):
+    """无鉴权 token 的客户端（用于验证 401/403 路径）。"""
+    monkeypatch.setattr("src.web.admin.get_connection", lambda: temp_db_conn)
+    monkeypatch.setenv("ADMIN_TOKEN", "test-secret")
     app = FastAPI()
     app.include_router(router)
     return TestClient(app)
@@ -144,3 +162,51 @@ def test_list_messages_filter(admin_client, temp_db_conn):
     r = admin_client.get("/admin/api/messages?is_directed=true")
     assert len(r.json()) == 1
     assert r.json()[0]["sender"] == "张三"
+
+
+# ── 阶段 3/6：鉴权测试 ──────────────────────────────
+
+def test_settle_requires_token(unauth_client, hotpot_event):
+    """无 token 时 settle 应返回 401。"""
+    eid = hotpot_event["event_id"]
+    r = unauth_client.post(f"/admin/api/events/{eid}/settle")
+    assert r.status_code == 401
+
+
+def test_settle_wrong_token_returns_401(unauth_client, hotpot_event):
+    """错误 token 时 settle 应返回 401。"""
+    eid = hotpot_event["event_id"]
+    r = unauth_client.post(
+        f"/admin/api/events/{eid}/settle",
+        headers={"X-Admin-Token": "wrong"},
+    )
+    assert r.status_code == 401
+
+
+def test_settle_correct_token_succeeds(unauth_client, hotpot_event):
+    """正确 token 时 settle 应成功。"""
+    eid = hotpot_event["event_id"]
+    r = unauth_client.post(
+        f"/admin/api/events/{eid}/settle",
+        headers={"X-Admin-Token": "test-secret"},
+    )
+    assert r.status_code == 200
+
+
+def test_cancel_requires_token(unauth_client, hotpot_event):
+    """无 token 时 cancel 应返回 401。"""
+    eid = hotpot_event["event_id"]
+    r = unauth_client.post(f"/admin/api/events/{eid}/cancel")
+    assert r.status_code == 401
+
+
+def test_get_endpoints_no_auth_required(unauth_client, hotpot_event):
+    """读操作（GET）不应强制鉴权（兼容前端浏览）。"""
+    eid = hotpot_event["event_id"]
+    # 各种 GET 都应正常
+    assert unauth_client.get("/admin/api/health").status_code == 200
+    assert unauth_client.get("/admin/api/stats").status_code == 200
+    assert unauth_client.get("/admin/api/events").status_code == 200
+    assert unauth_client.get(f"/admin/api/events/{eid}").status_code == 200
+    assert unauth_client.get("/admin/api/datapoints").status_code == 200
+    assert unauth_client.get("/admin/api/messages").status_code == 200

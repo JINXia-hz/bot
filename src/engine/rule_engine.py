@@ -219,7 +219,7 @@ class Clause:
         """创建图关系。
 
         Args:
-            rel_type: 关系类型（BELONGS_TO, DATA_LINE, PRODUCED, CONSUMED, ...）
+            rel_type: 关系类型（BELONGS_TO, DATA_LINE）
             from_var: 源节点 ID
             to_var: 目标节点 ID
             props: 关系属性（可选）

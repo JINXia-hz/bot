@@ -8,31 +8,48 @@
 
 import json
 import logging
+from contextvars import ContextVar
 from typing import Any
 
 from src.engine.rule_engine import (
     Rule, RuleBase, Fact, Var, Binding, Clause,
 )
 from src.engine.graph_searcher import GraphSearcher
+from src.graph.base_repo import _new_id
 
 logger = logging.getLogger(__name__)
 
+# ops buffer 跟随调用上下文而非引擎实例。
+# 这避免了"InferenceEngine 是单例 + 多个并发 forward_chain 调用
+# 互相污染 _ops"的隐患（阶段 2 修复）。
+_ops_var: ContextVar[list[dict]] = ContextVar("inference_ops", default=None)
+
+# 规则递归深度上限，防止互递归 / 复杂度爆炸导致栈溢出。
+# 实际规则链深度通常 < 5（expense → compute_event_balance → balance 子规则）。
+_MAX_PROVE_DEPTH = 32
+
 
 def _get_field(item: dict, field: str) -> Any:
-    """从 item 中提取字段，优先尝试顶层字段，再尝试 payload 嵌套字段。"""
+    """从 item 中提取字段，优先尝试顶层字段，再尝试 payload 嵌套字段。
+
+    缺失时返回 None（由上层 _do_compute 决定如何处理 None）。
+    旧实现会静默返回 0，掩盖规则数据形状错误——这里改为显式 None。
+    """
+    if not isinstance(item, dict):
+        return None
     if field in item:
         return item[field]
     payload = item.get("payload", {})
     if isinstance(payload, dict):
-        return payload.get(field, 0)
+        return payload.get(field)
     if isinstance(payload, str):
         try:
             pl = json.loads(payload)
             if isinstance(pl, dict):
-                return pl.get(field, 0)
+                return pl.get(field)
         except (json.JSONDecodeError, TypeError):
             pass
-    return 0
+    return None
 
 
 class InferenceEngine:
@@ -52,7 +69,6 @@ class InferenceEngine:
     def __init__(self, rule_base: RuleBase, searcher: GraphSearcher):
         self.rule_base = rule_base
         self.searcher = searcher
-        self._ops: list[dict] = []
         # ActionHandler 延迟初始化避免循环导入
         self._action_handler = None
 
@@ -63,8 +79,32 @@ class InferenceEngine:
             self._action_handler = ActionHandler(self)
         return self._action_handler
 
+    @property
+    def _ops(self) -> list[dict]:
+        """当前调用上下文的 ops buffer。
+
+        通过 ContextVar 跟随 forward_chain 调用隔离，避免单例引擎在并发
+        场景下 ops 串扰。当不在 forward_chain 上下文中时返回 fallback
+        （向后兼容直接访问 ``engine._ops`` 的旧代码）。
+        """
+        buf = _ops_var.get()
+        if buf is None:
+            # 不在 forward_chain 上下文中：使用实例 fallback（向后兼容）
+            if not hasattr(self, "_ops_fallback"):
+                self._ops_fallback = []
+            return self._ops_fallback
+        return buf
+
+    def emit_op(self, op: dict) -> None:
+        """供 ActionHandler 等组件追加副作用 op 的公开接口。
+
+        自动写入当前调用上下文的 ops buffer。若不在 forward_chain
+        上下文中，写入实例 fallback。
+        """
+        self._ops.append(op)
+
     def collect_ops(self) -> list[dict]:
-        """获取收集到的所有操作指令，并清空。"""
+        """获取收集到的所有操作指令，并清空当前 buffer。"""
         ops = [self._sanitize_unbound_vars(op) for op in self._ops]
         self._ops.clear()
         return ops
@@ -102,8 +142,19 @@ class InferenceEngine:
         logger.info(f"[inference] 查询结果: {len(bindings)} 个解")
         return bindings
 
-    def _prove(self, goal: Fact, binding: Binding) -> list[Binding]:
-        """证明 goal，从当前 binding 出发返回所有扩展 binding。"""
+    def _prove(self, goal: Fact, binding: Binding, depth: int = 0) -> list[Binding]:
+        """证明 goal，从当前 binding 出发返回所有扩展 binding。
+
+        Args:
+            depth: 当前递归深度（防止互递归爆栈）
+        """
+        if depth > _MAX_PROVE_DEPTH:
+            logger.warning(
+                f"[inference] 后向链递归深度超限 ({_MAX_PROVE_DEPTH})，"
+                f"goal={goal.predicate} 被截断。可能存在规则互递归。"
+            )
+            return []
+
         all_bindings: list[Binding] = []
 
         # 1. 图事实查询——直接从 kuzu 查
@@ -112,7 +163,7 @@ class InferenceEngine:
 
         # 2. 规则链推理——找结论匹配的规则
         for rule in self.rule_base.get_by_conclusion(goal.predicate):
-            rule_bindings = self._prove_rule(rule, goal, binding)
+            rule_bindings = self._prove_rule(rule, goal, binding, depth=depth + 1)
             all_bindings.extend(rule_bindings)
 
         return all_bindings
@@ -121,7 +172,7 @@ class InferenceEngine:
         """尝试将 goal 作为图查询来证明。
 
         通过 Clause.graph 风格的调用处理：将 goal 映射到对应的 query_name。
-        图查询 -> 事实的映射由 `_goal_to_graph_query` 处理。
+        图查询 -> 事实的映射由 ``_goal_to_graph_query`` 处理。
         """
         query_name, params = self._goal_to_graph_query(goal, binding)
         if query_name is None:
@@ -141,10 +192,9 @@ class InferenceEngine:
 
         bindings_out = []
         for item in items:
-            b = binding.copy()
-            success = self._unify_goal_with_item(goal, item, b)
-            if success:
-                bindings_out.append(b)
+            ok, new_b = self._unify_goal_with_item(goal, item, binding)
+            if ok:
+                bindings_out.append(new_b)
 
         return bindings_out
 
@@ -196,36 +246,50 @@ class InferenceEngine:
 
         return mapping.get(predicate, (None, {}))
 
-    def _unify_goal_with_item(self, goal: Fact, item: dict, binding: Binding) -> bool:
+    def _unify_goal_with_item(self, goal: Fact, item: dict, binding: Binding) -> tuple[bool, Binding]:
         """将 goal 的 args 与图查询返回的 item 进行统一。
 
         例如 goal.args = {"event_id": Var("E"), "title": "火锅局"}
             item = {"id": "e1", "title": "火锅局", "status": "active"}
-        则 binding 中 Var("E") → "e1"
+        则返回 (True, 新 Binding)，其中 Var("E") → "e1"。
+
+        采用函数式风格：始终基于 ``binding.extend`` 累积产生新 Binding，
+        旧实现会原地 ``binding.mapping.update``，破坏不变量。
         """
+        b = binding
         for key, expected in goal.args.items():
             actual = item.get(key)
             if actual is None:
                 continue
 
             if isinstance(expected, Var):
-                extended = binding.extend(expected, actual)
+                extended = b.extend(expected, actual)
                 if extended is None:
-                    return False
-                # 原地更新 binding（这里用 binding.mapping 直接更新）
-                binding.mapping.update(extended.mapping)
+                    return False, binding
+                b = extended
             elif expected != actual:
-                return False
+                return False, binding
 
-        return True
+        return True, b
 
-    def _prove_rule(self, rule: Rule, goal: Fact, binding: Binding) -> list[Binding]:
+    def _prove_rule(self, rule: Rule, goal: Fact, binding: Binding,
+                    depth: int = 0) -> list[Binding]:
         """证明一条规则。
 
         1. 将规则结论与 goal 统一，提取初始绑定
         2. 逐一证明每条 condition
         3. 返回所有成功绑定
+
+        Args:
+            depth: 递归深度（防互递归爆栈）
         """
+        if depth > _MAX_PROVE_DEPTH:
+            logger.warning(
+                f"[inference] 规则递归深度超限 ({_MAX_PROVE_DEPTH})，"
+                f"rule={rule.name} 被截断。"
+            )
+            return []
+
         # 统一结论与 goal
         b = self._unify_conclusion(rule.conclusion, goal, binding)
         if b is None:
@@ -236,7 +300,7 @@ class InferenceEngine:
         for clause_dict in rule.conditions:
             new_bindings = []
             for current_b in bindings:
-                results = self._prove_clause(clause_dict, current_b)
+                results = self._prove_clause(clause_dict, current_b, depth=depth)
                 new_bindings.extend(results)
             bindings = new_bindings
             if not bindings:
@@ -286,20 +350,20 @@ class InferenceEngine:
     # 子句证明
     # ═══════════════════════════════════════════════
 
-    def _prove_clause(self, clause: dict, binding: Binding) -> list[Binding]:
+    def _prove_clause(self, clause: dict, binding: Binding, depth: int = 0) -> list[Binding]:
         """证明单个子句，从给定 binding 出发返回所有扩展 binding。"""
         clause_type = clause.get("type", "")
 
         if clause_type == "graph":
             return self._prove_graph_clause(clause, binding)
         elif clause_type == "rule":
-            return self._prove_rule_clause(clause, binding)
+            return self._prove_rule_clause(clause, binding, depth=depth)
         elif clause_type == "builtin":
             return self._prove_builtin(clause, binding)
         elif clause_type == "compute":
             return self._prove_compute(clause, binding)
         elif clause_type == "not_":
-            return self._prove_not(clause, binding)
+            return self._prove_not(clause, binding, depth=depth)
         elif clause_type == "resolve":
             return self._prove_resolve(clause, binding)
         elif clause_type == "create_dp":
@@ -357,8 +421,14 @@ class InferenceEngine:
             b = extended
         return [b]
 
-    def _prove_rule_clause(self, clause: dict, binding: Binding) -> list[Binding]:
+    def _prove_rule_clause(self, clause: dict, binding: Binding, depth: int = 0) -> list[Binding]:
         """证明引用另一条规则的子句。"""
+        if depth > _MAX_PROVE_DEPTH:
+            logger.warning(
+                f"[inference] rule clause 递归深度超限 ({_MAX_PROVE_DEPTH})。"
+            )
+            return []
+
         rule_name = clause["rule_name"]
         binds = binding.resolve(clause["binds"])
 
@@ -369,11 +439,11 @@ class InferenceEngine:
         rules = self.rule_base.get_by_conclusion(rule_name)
         if not rules:
             # 可能是一个图查询
-            return self._prove(Fact(predicate=rule_name, args=binds), binding)
+            return self._prove(Fact(predicate=rule_name, args=binds), binding, depth=depth + 1)
 
         all_bindings = []
         for rule in rules:
-            rule_bindings = self._prove_rule(rule, goal, binding)
+            rule_bindings = self._prove_rule(rule, goal, binding, depth=depth + 1)
             all_bindings.extend(rule_bindings)
         return all_bindings
 
@@ -408,10 +478,10 @@ class InferenceEngine:
             logger.warning(f"[inference] 未知 builtin: {op}")
             return []
 
-    def _prove_not(self, clause: dict, binding: Binding) -> list[Binding]:
+    def _prove_not(self, clause: dict, binding: Binding, depth: int = 0) -> list[Binding]:
         """否定子句：内层 clause 无解时才成功。"""
         inner = clause["clause"]
-        results = self._prove_clause(inner, binding)
+        results = self._prove_clause(inner, binding, depth=depth)
         return [binding] if not results else []
 
     def _prove_compute(self, clause: dict, binding: Binding) -> list[Binding]:
@@ -449,7 +519,10 @@ class InferenceEngine:
                 total = 0.0
                 for item in (items if isinstance(items, list) else []):
                     if isinstance(item, dict):
-                        total += float(_get_field(item, field))
+                        val = _get_field(item, field)
+                        if val is None:
+                            continue
+                        total += float(val)
                 return total
             elif op == "count":
                 items = args[0]
@@ -458,8 +531,17 @@ class InferenceEngine:
                 items, field = args[0], args[1]
                 if not isinstance(items, list) or not items:
                     return 0.0
-                total = sum(float(_get_field(item, field)) for item in items if isinstance(item, dict))
-                return total / len(items)
+                total = 0.0
+                n = 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    val = _get_field(item, field)
+                    if val is None:
+                        continue
+                    total += float(val)
+                    n += 1
+                return total / n if n else 0.0
             elif op == "divide":
                 return float(args[0]) / float(args[1]) if float(args[1]) != 0 else 0.0
             elif op == "subtract":
@@ -481,7 +563,13 @@ class InferenceEngine:
                 # 从列表中提取字段值
                 items, field = args[0], args[1]
                 if isinstance(items, list):
-                    return [item.get(field, 0) for item in items if isinstance(item, dict)]
+                    out = []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        val = _get_field(item, field)
+                        out.append(val if val is not None else 0)
+                    return out
                 return []
             else:
                 logger.warning(f"[inference] 未知计算: {op}")
@@ -505,8 +593,7 @@ class InferenceEngine:
         resolved = binding.resolve(clause["params"])
         result_var = clause.get("result_var")
 
-        # ID 预生成，以便后续 link 引用
-        from src.graph.base_repo import _new_id
+        # ID 预生成（_new_id 在模块顶层 import），以便后续 link 引用
         dp_id = _new_id()
 
         op = {
@@ -527,25 +614,31 @@ class InferenceEngine:
         return [b]
 
     def _prove_link(self, clause: dict, binding: Binding) -> list[Binding]:
-        """创建图关系（写入 ops 队列）。"""
-        resolved = binding.resolve(clause)
-        from_id = resolved.get("from_var")
-        to_id = resolved.get("to_var")
-        rel_type = resolved.get("rel_type")
-        props = resolved.get("props")
+        """创建图关系（写入 ops 队列）。
 
-        # from_var/to_var 是 Var，需要从 binding 取实际值
-        from_id = binding.get(clause["from_var"]) if isinstance(clause.get("from_var"), Var) else from_id
-        to_id = binding.get(clause["to_var"]) if isinstance(clause.get("to_var"), Var) else to_id
+        直接对 from_var / to_var 调用 binding.get 一次（避免双重 resolve）。
+        未绑定的 Var（仍是 Var 实例）视为缺端点。
+        """
+        from_id = binding.get(clause["from_var"])
+        to_id = binding.get(clause["to_var"])
+        rel_type = binding.get(clause["rel_type"])
+        props = binding.get(clause["props"]) if "props" in clause else None
 
-        if from_id and to_id:
-            self._ops.append({
-                "type": "link",
-                "rel_type": rel_type,
-                "from_id": from_id,
-                "to_id": to_id,
-                "props": props,
-            })
+        # 未绑定的 Var 仍是 Var 实例；显式 None / Var 都视为缺端点
+        if from_id is None or to_id is None or \
+                isinstance(from_id, Var) or isinstance(to_id, Var):
+            logger.warning(
+                f"[inference] link 缺少端点: from={from_id} to={to_id} rel={rel_type}"
+            )
+            return [binding]
+
+        self._ops.append({
+            "type": "link",
+            "rel_type": rel_type,
+            "from_id": from_id,
+            "to_id": to_id,
+            "props": props,
+        })
 
         return [binding]
 
@@ -564,7 +657,14 @@ class InferenceEngine:
         op_name = clause["op"]
         params = binding.resolve(clause["params"])
 
-        result = self.action_handler.handle(op_name, params, binding)
+        try:
+            result = self.action_handler.handle(op_name, params, binding)
+        except Exception as e:
+            logger.error(
+                f"[inference] action '{op_name}' 执行异常: {e}", exc_info=True
+            )
+            return []
+
         if not result[0]:
             return []
 
@@ -586,10 +686,10 @@ class InferenceEngine:
         或定时由 Scheduler 调用（new_fact=None）做周期性检测。
 
         流程：
-        1. 匹配所有 rules.triggers 与新事实（或无条件触发器）
-        2. 执行匹配规则的 conditions
-        3. 收集 create_dp / link / action 操作
-        4. 递归：如果有新事实产出，继续前向链
+        1. 在当前上下文中建立独立的 ops buffer（避免并发串扰）
+        2. 匹配所有 rules.triggers 与新事实（或无条件触发器）
+        3. 执行匹配规则的 conditions
+        4. 收集 create_dp / link / action 操作
 
         Args:
             new_fact: 新注入的事实（None 表示定时检测）
@@ -597,21 +697,24 @@ class InferenceEngine:
         Returns:
             所有操作指令列表（含 create_dp, link, create_event, create_fl 等）
         """
-        self._ops.clear()
+        # 建立本次调用的独立 ops buffer，通过 ContextVar 隔离
+        token = _ops_var.set([])
+        try:
+            if new_fact is not None:
+                logger.info(f"[inference] 前向链触发: {new_fact}")
+                # 匹配 triggers 并提取初始绑定
+                matched_with_binding = self._match_triggers_with_binding(new_fact)
+                for rule, init_binding in matched_with_binding:
+                    self._prove_rule(rule, rule.conclusion, init_binding, depth=0)
+            else:
+                # 定时检测：触发所有无条件的周期规则
+                for rule in self.rule_base.get_all_rules():
+                    if self._is_timed_rule(rule):
+                        self._prove_rule(rule, rule.conclusion, Binding(), depth=0)
 
-        if new_fact is not None:
-            logger.info(f"[inference] 前向链触发: {new_fact}")
-            # 匹配 triggers 并提取初始绑定
-            matched_with_binding = self._match_triggers_with_binding(new_fact)
-            for rule, init_binding in matched_with_binding:
-                self._prove_rule(rule, rule.conclusion, init_binding)
-        else:
-            # 定时检测：触发所有无条件的周期规则
-            for rule in self.rule_base.get_all_rules():
-                if self._is_timed_rule(rule):
-                    self._prove_rule(rule, rule.conclusion, Binding())
-
-        return self.collect_ops()
+            return self.collect_ops()
+        finally:
+            _ops_var.reset(token)
 
     def _match_triggers_with_binding(self, fact: Fact) -> list[tuple]:
         """根据新事实匹配规则触发器，同时提取变量绑定。"""
@@ -643,10 +746,6 @@ class InferenceEngine:
                         matched.append((rule, b))
                     break
         return matched
-
-    def _match_triggers(self, fact: Fact) -> list:
-        """根据新事实匹配规则触发器（兼容旧接口）。"""
-        return [r for r, _ in self._match_triggers_with_binding(fact)]
 
     def _is_timed_rule(self, rule: Rule) -> bool:
         """判断是否为定时触发规则（无 trigger action，但有 conditions 需要周期性检查）。"""
