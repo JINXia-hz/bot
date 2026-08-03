@@ -429,9 +429,8 @@ class Orchestrator:
             dp_id=dp_id,
         )
 
-        # 关联到事件（BELONGS_TO 关系，核心保留）
-        if event_id:
-            self.dp_repo.link_to_event(created_id, event_id)
+        # BELONGS_TO 已删除：DataPoint 自带 event_id 字段作为上下文标签，
+        # 不再需要显式连边到 Event。查询时用 dp.event_id = e.id 匹配。
 
         # 方案 B：PRODUCED 关系已删除。"dp 由哪个 action 产出"的溯源
         # 改由 DATA_LINE.action_log_id 属性承载（如该 dp 是后续 dp 的
@@ -441,7 +440,10 @@ class Orchestrator:
         return created_id
 
     def _exec_link(self, op_dict: dict) -> None:
-        """落地一个 link 操作。"""
+        """落地一个 link 操作。
+
+        BELONGS_TO 已删除，现在只处理 DATA_LINE（因果链）。
+        """
         rel_type = op_dict.get("rel_type", "")
         from_id = op_dict.get("from_id", "")
         to_id = op_dict.get("to_id", "")
@@ -449,15 +451,17 @@ class Orchestrator:
         if not from_id or not to_id:
             return
 
-        if rel_type == "BELONGS_TO":
-            self.dp_repo.link_to_event(from_id, to_id)
-        elif rel_type == "DATA_LINE":
+        if rel_type == "DATA_LINE":
             self.dp_repo.link_data_line(from_id, to_id, "", op_dict.get("event_id"))
         else:
             logger.warning(f"[orchestrator] 未知关系类型: {rel_type}")
 
     def _ensure_participant_in_event(self, user_name: str, event_id: str, event_title: str) -> None:
-        """确保某用户作为 participant_entry 加入事件（幂等）。"""
+        """确保某用户作为 participant_entry 加入事件（幂等）。
+
+        participant_entry dp 自带 event_id 字段作为上下文标签，
+        不再需要 BELONGS_TO 边。
+        """
         if not user_name or not event_id:
             return
         existing = self.inference.searcher.execute("user_in_event", {
@@ -466,13 +470,12 @@ class Orchestrator:
         })
         if existing:
             return
-        dp_id = self.dp_repo.create(
+        self.dp_repo.create(
             dp_type="participant_entry",
             user_name=user_name,
             payload={"event_title": event_title, "role": "participant"},
             event_id=event_id,
         )
-        self.dp_repo.link_to_event(dp_id, event_id)
         logger.info(f"[orchestrator] 将 {user_name} 加入事件 {event_id}")
 
     # ═══════════════════════════════════════════════════

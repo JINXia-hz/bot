@@ -92,19 +92,16 @@ def _create_event(conn, eid, title, created_by):
 def _create_expense(dp_repo, eid, user, amt, note):
     dpid = f"dp_exp_{user}_{amt}_{note}"
     dp_repo.create("expense", user, {"amount": amt, "category": "餐饮", "note": note}, event_id=eid, dp_id=dpid)
-    dp_repo.link_to_event(dpid, eid)
 
 
 def _create_balance(dp_repo, eid, balances):
     dpid = f"dp_balance_{eid}"
     dp_repo.create("balance", "system", balances, event_id=eid, dp_id=dpid)
-    dp_repo.link_to_event(dpid, eid)
 
 
 def _create_debt(dp_repo, eid, debtor, creditor, amt):
     dpid = f"dp_debt_{debtor}_{creditor}_{eid}"
     dp_repo.create("debt", debtor, {"debtor": debtor, "creditor": creditor, "amount": amt}, event_id=eid, dp_id=dpid)
-    dp_repo.link_to_event(dpid, eid)
 
 
 @pytest.fixture

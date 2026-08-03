@@ -133,8 +133,6 @@ def test_repay_marks_original_debt_settled(temp_db_conn):
     dp_repo.create("debt", "李四",
                    {"debtor": "李四", "creditor": "张三", "amount": 30, "status": "active"},
                    event_id="e1", dp_id="d1")
-    dp_repo.link_to_event("d1", "e1")
-
     searcher = GraphSearcher(temp_db_conn)
     engine = InferenceEngine(get_rule_base(), searcher)
 
@@ -169,8 +167,6 @@ def test_repay_overflow_creates_credit(temp_db_conn):
     dp_repo.create("debt", "李四",
                    {"debtor": "李四", "creditor": "张三", "amount": 30, "status": "active"},
                    event_id="e1", dp_id="d1")
-    dp_repo.link_to_event("d1", "e1")
-
     searcher = GraphSearcher(temp_db_conn)
     engine = InferenceEngine(get_rule_base(), searcher)
 

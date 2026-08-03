@@ -20,14 +20,17 @@
 | **Event** | 管理容器（"块"） | 状态可切换 | "火锅局" → active / settled / cancelled |
 | **ActionLog** | 一次行动的审计记录 | 不可变 | 某次 record_expense 的执行记录 |
 
-### 1.2 两条关系（边）
+### 1.2 一条关系（边）
 
 ```
 DataPoint ──DATA_LINE──→ DataPoint             "因果关系链"
-DataPoint ──BELONGS_TO──→ Event                "归属于哪个事件"
 ```
 
-> **精简说明**：原版有 8 条关系，但其中 6 条（`PRODUCED`/`CONSUMED`/`GENERATED`/`TRIGGERED`/`TRANSLATES_TO`/`MANAGES`）都是"只写不读"的审计边——代码中创建后从未通过它们查询。这些关联信息已改由列字段承载（`FormalLanguage.parent_message_id`、`parent_log_id`，以及 `DATA_LINE.action_log_id` 属性），图结构聚焦于真正参与业务查询的两条核心关系。
+> **设计理念**：DataPoint 不"归属"于 Event——是命令/dp 开启了事件，事件中的 dp 是独立的节点，自带 `event_id` 字段作为上下文标签。查询"事件下的 dp"用 `dp.event_id = e.id` 字段匹配。
+>
+> DATA_LINE 是唯一的边：因果链（expense→balance→debt）无法从字段推断，必须显式记录。既然只剩这一种边，"边的类型"概念自然消失。
+>
+> **历史精简**：原版有 8 条关系，其中 6 条审计边（PRODUCED/CONSUMED/GENERATED/TRIGGERED/TRANSLATES_TO/MANAGES）只写不读，已删除（关联信息改由列字段承载）；BELONGS_TO 用 `event_id` 字段替代。
 
 ### 1.3 DataPoint 的数据线（DATA_LINE）
 
@@ -300,7 +303,7 @@ src/
 │
 ├── graph/                     # kuzu 图数据库层
 │   ├── connection.py          # 连接管理（单例）
-│   ├── schema.py              # DDL：5 张节点表 + 2 张关系表
+│   ├── schema.py              # DDL：5 张节点表 + 1 张关系表（DATA_LINE）
 │   ├── base_repo.py           # 基类（execute / new_id / now）
 │   ├── data_point_repo.py     # DataPoint CRUD + 关系操作
 │   ├── event_repo.py          # Event CRUD + 生命周期

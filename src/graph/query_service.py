@@ -133,25 +133,33 @@ class QueryService:
     def user_active_events(self, user_name: str) -> list[dict]:
         """用户参与的 active 事件。
 
-        合并原 ``EventRepo.list_active_by_user`` + ``_q_user_active_events``
-        + ``_q_events_for_person``（三者本质相同）。
+        实现：先查用户 dp 的 event_id 集合，再匹配 active 事件
+        （DataPoint 不再通过 BELONGS_TO 边连接 Event，改用 event_id 字段）。
         """
         if not user_name:
             return []
-        return self._fetch_all_nodes(
-            "MATCH (e:Event {status: 'active'}) "
-            "MATCH (dp:DataPoint)-[:BELONGS_TO]->(e) "
-            "WHERE dp.user_name = $user "
-            "RETURN DISTINCT e ORDER BY e.created_at ASC",
+        # 子查询取用户涉及的 event_id，再过滤 active
+        result = self.conn.execute(
+            "MATCH (dp:DataPoint {user_name: $user}) "
+            "WITH DISTINCT dp.event_id AS eid "
+            "MATCH (e:Event {id: eid, status: 'active'}) "
+            "RETURN e ORDER BY e.created_at ASC",
             {"user": user_name},
         )
+        items = []
+        while result.has_next():
+            node = dict(result.get_next()[0])
+            items.append(node)
+        return items
 
     def events_for_person(self, user_name: str) -> list[dict]:
         """``user_active_events`` 的语义别名（仅返回 id/title 轻量字段）。"""
         if not user_name:
             return []
         result = self.conn.execute(
-            "MATCH (dp:DataPoint {user_name: $user})-[:BELONGS_TO]->(e:Event {status: 'active'}) "
+            "MATCH (dp:DataPoint {user_name: $user}) "
+            "WITH DISTINCT dp.event_id AS eid "
+            "MATCH (e:Event {id: eid, status: 'active'}) "
             "RETURN DISTINCT e.id AS eid, e.title AS etitle, e.created_at AS ts "
             "ORDER BY ts ASC",
             {"user": user_name},
@@ -218,11 +226,11 @@ class QueryService:
         )
 
     def event_datapoints(self, event_id: str) -> list[dict]:
-        """事件下所有数据点（合并原 ``DataPointRepo.get_event_datapoints``）。"""
+        """事件下所有数据点（通过 dp.event_id 字段匹配，不再走 BELONGS_TO）。"""
         if not event_id:
             return []
         return self._fetch_all_nodes(
-            "MATCH (dp:DataPoint)-[:BELONGS_TO]->(e:Event {id: $eid}) "
+            "MATCH (dp:DataPoint {event_id: $eid}) "
             "RETURN dp ORDER BY dp.created_at ASC",
             {"eid": event_id},
         )
@@ -232,7 +240,7 @@ class QueryService:
         if not event_id:
             return []
         return self._fetch_all_nodes(
-            "MATCH (dp:DataPoint {dp_type: 'expense'})-[:BELONGS_TO]->(e:Event {id: $eid}) "
+            "MATCH (dp:DataPoint {dp_type: 'expense', event_id: $eid}) "
             "RETURN dp ORDER BY dp.created_at ASC",
             {"eid": event_id},
         )
@@ -242,7 +250,7 @@ class QueryService:
         if not event_id:
             return []
         result = self.conn.execute(
-            "MATCH (dp:DataPoint)-[:BELONGS_TO]->(e:Event {id: $eid}) "
+            "MATCH (dp:DataPoint {event_id: $eid}) "
             "WHERE dp.dp_type IN ['expense', 'income', 'participant_entry'] "
             "RETURN DISTINCT dp.user_name",
             {"eid": event_id},
@@ -312,11 +320,11 @@ class QueryService:
         return lines
 
     def user_in_event(self, user_name: str, event_id: str) -> dict | None:
-        """检查用户是否在某事件中有数据点。"""
+        """检查用户是否在某事件中有数据点（通过字段匹配）。"""
         if not user_name or not event_id:
             return None
         result = self.conn.execute(
-            "MATCH (dp:DataPoint {user_name: $user})-[:BELONGS_TO]->(e:Event {id: $eid}) "
+            "MATCH (dp:DataPoint {user_name: $user, event_id: $eid}) "
             "RETURN dp LIMIT 1",
             {"user": user_name, "eid": event_id},
         )
@@ -398,7 +406,7 @@ class QueryService:
         if not event_id:
             return None
         return self._fetch_one_node(
-            "MATCH (dp:DataPoint {dp_type: 'balance'})-[:BELONGS_TO]->(e:Event {id: $eid}) "
+            "MATCH (dp:DataPoint {dp_type: 'balance', event_id: $eid}) "
             "RETURN dp ORDER BY dp.created_at DESC LIMIT 1",
             {"eid": event_id},
         )
@@ -408,7 +416,7 @@ class QueryService:
         if not event_id:
             return []
         return self._fetch_all_nodes(
-            "MATCH (dp:DataPoint {dp_type: 'debt'})-[:BELONGS_TO]->(e:Event {id: $eid}) "
+            "MATCH (dp:DataPoint {dp_type: 'debt', event_id: $eid}) "
             "RETURN dp ORDER BY dp.created_at ASC",
             {"eid": event_id},
         )
@@ -439,7 +447,8 @@ class QueryService:
         if not debtor or not creditor:
             return []
         result = self.conn.execute(
-            "MATCH (dp:DataPoint {dp_type: 'debt'})-[:BELONGS_TO]->(e:Event {status: 'active'}) "
+            "MATCH (dp:DataPoint {dp_type: 'debt'}), (e:Event {status: 'active'}) "
+            "WHERE dp.event_id = e.id "
             "RETURN dp, e.id, e.title ORDER BY dp.created_at ASC"
         )
         items = []
@@ -471,7 +480,8 @@ class QueryService:
         if not user_name:
             return None
         result = self.conn.execute(
-            "MATCH (dp:DataPoint {dp_type: 'debt'})-[:BELONGS_TO]->(e:Event {status: 'active'}) "
+            "MATCH (dp:DataPoint {dp_type: 'debt'}), (e:Event {status: 'active'}) "
+            "WHERE dp.event_id = e.id "
             "RETURN dp, e.title"
         )
         total_owe = 0.0
@@ -527,14 +537,19 @@ class QueryService:
 
     def active_events_with_new_expenses(self) -> list[dict]:
         """有新增支出但尚未更新 balance 的活跃事件。"""
-        return self._fetch_all_nodes(
+        result = self.conn.execute(
             "MATCH (e:Event {status: 'active'}) "
-            "MATCH (exp:DataPoint {dp_type: 'expense'})-[:BELONGS_TO]->(e) "
-            "OPTIONAL MATCH (bal:DataPoint {dp_type: 'balance'})-[:BELONGS_TO]->(e) "
+            "MATCH (exp:DataPoint {dp_type: 'expense', event_id: e.id}) "
+            "OPTIONAL MATCH (bal:DataPoint {dp_type: 'balance', event_id: e.id}) "
             "WITH e, COUNT(DISTINCT exp) AS exp_count, COUNT(DISTINCT bal) AS bal_count "
             "WHERE exp_count > bal_count "
             "RETURN e"
         )
+        items = []
+        while result.has_next():
+            node = dict(result.get_next()[0])
+            items.append(node)
+        return items
 
     def _q_active_events_with_new_expenses(self, params: dict) -> list[dict]:
         return self.active_events_with_new_expenses()
@@ -572,7 +587,7 @@ class QueryService:
         """
         result = self.conn.execute(
             "MATCH (e:Event {status: 'active'}) "
-            "MATCH (dp:DataPoint)-[:BELONGS_TO]->(e) "
+            "MATCH (dp:DataPoint {event_id: e.id}) "
             "WHERE dp.dp_type IN ['expense', 'income', 'participant_entry'] "
             "WITH e, COLLECT(DISTINCT dp.user_name) AS users "
             "RETURN e.id, e.title, users "
@@ -597,10 +612,11 @@ class QueryService:
         if not user_name:
             return []
         result = self.conn.execute(
-            "MATCH (e:Event {status: 'active'}) "
-            "MATCH (dp:DataPoint)-[:BELONGS_TO]->(e) "
-            "WHERE dp.user_name = $user "
-            "WITH e, COUNT(DISTINCT dp) AS dp_count "
+            "MATCH (dp:DataPoint {user_name: $user}) "
+            "WITH DISTINCT dp.event_id AS eid "
+            "MATCH (e:Event {id: eid, status: 'active'}) "
+            "OPTIONAL MATCH (sub:DataPoint {event_id: e.id}) "
+            "WITH e, COUNT(DISTINCT sub) AS dp_count "
             "RETURN e.title, e.trigger_type, e.auto_settle_at, "
             "       dp_count, e.created_at, e.created_by, e.id "
             "ORDER BY e.created_at DESC LIMIT $limit",

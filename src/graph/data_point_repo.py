@@ -98,14 +98,6 @@ class DataPointRepo(BaseRepo):
 
     # ── 关系操作 ────────────────────────────────
 
-    def link_to_event(self, dp_id: str, event_id: str) -> None:
-        """建立 BELONGS_TO 关系：DataPoint → Event。"""
-        self.execute("""
-            MATCH (dp:DataPoint {id: $dp_id})
-            MATCH (e:Event {id: $event_id})
-            CREATE (dp)-[:BELONGS_TO]->(e)
-        """, {"dp_id": dp_id, "event_id": event_id})
-
     def link_data_line(self, from_dp_id: str, to_dp_id: str,
                        action_log_id: str, event_id: str | None = None) -> None:
         """建立 DATA_LINE 关系：from → to（因果关系）。"""

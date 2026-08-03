@@ -51,8 +51,6 @@ def test_event_datapoints_decodes_payload(temp_db_conn):
     EventRepo(temp_db_conn).create("事件A", "u1", event_id="e1")
     dp_repo.create("expense", "u1", {"amount": 100, "note": "test"},
                    event_id="e1", dp_id="dp1")
-    dp_repo.link_to_event("dp1", "e1")
-
     qs = QueryService(temp_db_conn)
     dps = qs.event_datapoints("e1")
     assert len(dps) == 1
@@ -90,8 +88,6 @@ def test_user_active_events_filters_by_user(temp_db_conn):
     EventRepo(temp_db_conn).create("事件B", "u2", event_id="e2")
 
     dp_repo.create("expense", "alice", {"amount": 10}, event_id="e1", dp_id="dp1")
-    dp_repo.link_to_event("dp1", "e1")
-
     qs = QueryService(temp_db_conn)
     alices = qs.user_active_events("alice")
     assert len(alices) == 1
@@ -106,11 +102,8 @@ def test_event_participants_dedup(temp_db_conn):
     for i, amt in enumerate([10, 20, 30]):
         dp_repo.create("expense", "alice",
                        {"amount": amt}, event_id="e1", dp_id=f"dp{i}")
-        dp_repo.link_to_event(f"dp{i}", "e1")
     dp_repo.create("expense", "bob",
                    {"amount": 40}, event_id="e1", dp_id="dp_bob")
-    dp_repo.link_to_event("dp_bob", "e1")
-
     qs = QueryService(temp_db_conn)
     participants = qs.event_participants("e1")
     assert set(participants) == {"alice", "bob"}
@@ -155,13 +148,10 @@ def test_global_debts_between_excludes_settled(temp_db_conn):
     dp_repo.create("debt", "李四",
                    {"debtor": "李四", "creditor": "张三", "amount": 30, "status": "settled"},
                    event_id="e1", dp_id="dp_settled")
-    dp_repo.link_to_event("dp_settled", "e1")
     # 一笔有效的 debt
     dp_repo.create("debt", "李四",
                    {"debtor": "李四", "creditor": "张三", "amount": 50, "status": "active"},
                    event_id="e1", dp_id="dp_active")
-    dp_repo.link_to_event("dp_active", "e1")
-
     qs = QueryService(temp_db_conn)
     debts = qs.global_debts_between("李四", "张三")
     amounts = [d["amount"] for d in debts]
@@ -180,12 +170,9 @@ def test_global_owes_summary_classifies_direction(temp_db_conn):
     dp_repo.create("debt", "alice",
                    {"debtor": "alice", "creditor": "bob", "amount": 30},
                    event_id="e1", dp_id="dp1")
-    dp_repo.link_to_event("dp1", "e1")
     dp_repo.create("debt", "carol",
                    {"debtor": "carol", "creditor": "alice", "amount": 20},
                    event_id="e1", dp_id="dp2")
-    dp_repo.link_to_event("dp2", "e1")
-
     qs = QueryService(temp_db_conn)
     summary = qs.global_owes_summary("alice")
     assert summary is not None
@@ -200,10 +187,7 @@ def test_active_events_with_participants(temp_db_conn):
     dp_repo = DataPointRepo(temp_db_conn)
     EventRepo(temp_db_conn).create("事件A", "u1", event_id="e1")
     dp_repo.create("expense", "alice", {"amount": 10}, event_id="e1", dp_id="dp1")
-    dp_repo.link_to_event("dp1", "e1")
     dp_repo.create("expense", "bob", {"amount": 20}, event_id="e1", dp_id="dp2")
-    dp_repo.link_to_event("dp2", "e1")
-
     qs = QueryService(temp_db_conn)
     events = qs.active_events_with_participants()
     assert len(events) >= 1

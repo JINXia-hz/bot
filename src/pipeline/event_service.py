@@ -64,7 +64,7 @@ class EventService:
             payload=summary,
             event_id=event_id,
         )
-        self.dp_repo.link_to_event(summary_dp_id, event_id)
+        # BELONGS_TO 已删除：summary dp 自带 event_id 字段作为上下文标签
         self.event_repo.settle(event_id, summary_dp_id)
 
         logger.info(

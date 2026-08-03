@@ -165,8 +165,6 @@ def test_ensure_user_in_event_idempotent_when_already_present(temp_db_conn):
     EventRepo(temp_db_conn).create("事件A", "u_main", event_id="ev1")
     dp_repo.create("participant_entry", "u_already",
                    {"role": "participant"}, event_id="ev1", dp_id="dp_a")
-    dp_repo.link_to_event("dp_a", "ev1")
-
     class FakeSearcher:
         def execute(self, name, params):
             assert name == "user_in_event"

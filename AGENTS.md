@@ -41,7 +41,7 @@ py -3.12 bot.py
 src/
 ├── graph/                  # 图数据库层
 │   ├── connection.py       # 单例连接（线程安全，带锁）
-│   ├── schema.py           # DDL：5 节点 + 2 关系（BELONGS_TO / DATA_LINE；审计关系已精简为列字段）
+│   ├── schema.py           # DDL：5 节点 + 1 关系（DATA_LINE；BELONGS_TO 已用 event_id 字段替代）
 │   ├── base_repo.py        # 基类：execute / fetch_one / fetch_all / unpack_payload / transaction
 │   ├── data_point_repo.py  # DataPoint CRUD + mark_debt_settled
 │   ├── event_repo.py       # Event CRUD（查询已委托 QueryService）
@@ -89,6 +89,7 @@ src/
 - **阶段 5/6**：Web admin 鉴权（X-Admin-Token 或本地回环）+ 模块级单例 repo + 错误文案净化
 - **阶段 7**：启用 repay / 实现 set_reminder / record_income；删除 split_bill / pay_bill
 - **方案 B（关系精简）**：删除 6 条只写不读的审计关系（PRODUCED/CONSUMED/GENERATED/TRIGGERED/TRANSLATES_TO/MANAGES），从 8 关系精简到 2 关系（BELONGS_TO + DATA_LINE）。关联信息改由列字段承载。ActionLog 节点保留作纯字段审计。
+- **BELONGS_TO 移除**：进一步删除 BELONGS_TO 边——DataPoint 不"归属"于 Event，而是自带 `event_id` 字段作为上下文标签。事件由命令/dp 开启，事件中的点是独立的。从 2 关系精简到 1 关系（仅 DATA_LINE 因果链）。
 
 ## 已知遗留
 
